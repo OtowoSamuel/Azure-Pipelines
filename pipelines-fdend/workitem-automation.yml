@@ -1,0 +1,781 @@
+# =============================================================================
+# 🔄 Work Item State Automation Pipeline - WorkRobin
+# Automatically moves work items through workflow states based on PR/merge events
+# =============================================================================
+# 
+# WORKFLOW:
+# 1. PR Created/Updated → Move linked work items to "Code Review"
+# 2. PR Merged to develop → Move linked work items to "QA Testing"
+# 3. Merge to release/* → Move linked work items to "Deployed to Staging"
+# 4. Merge to main → Move linked work items to "Deployed to Production"
+# 
+# REQUIREMENTS:
+# - Enable "Allow scripts to access OAuth token" in pipeline settings
+# - Grant Build Service account: "Edit work items" permission
+# - Ensure states exist: Code Review, QA Testing, Deployed to Staging, Deployed to Production
+# =============================================================================
+
+name: WorkItem-Automation-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger:
+  branches:
+    include:
+      - develop
+      - release/*
+      - main
+
+pr:
+  branches:
+    include:
+      - develop
+
+variables:
+  # Configuration
+  - name: adoOrg
+    value: 'heunets'
+  - name: adoProject
+    value: 'WKRBN'
+  - name: codeReviewState
+    value: 'Code Review'
+  - name: qaTestingState
+    value: 'QA Testing'
+  - name: stagingState
+    value: 'Deployed to Staging'
+  - name: productionState
+    value: 'Deployed to Production'
+  - name: apiVersion
+    value: '7.1'
+  
+  # States that should NEVER be automatically changed
+  - name: protectedStates
+    value: 'Closed,Done,Resolved,Rejected,Released,Removed'
+  
+  # Retry configuration
+  - name: maxRetries
+    value: 3
+  - name: retryDelaySeconds
+    value: 5
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+
+# =============================================================================
+# STAGE 1: PR Review → Active State
+# =============================================================================
+- stage: PR_CodeReview
+  displayName: '📝 PR → Active'
+  condition: eq(variables['Build.Reason'], 'PullRequest')
+  jobs:
+  - job: SetCodeReview
+    displayName: 'Move Work Items to Active'
+    steps:
+    
+    - checkout: none
+    
+    - task: PowerShell@2
+      displayName: '📋 Update Work Items to Code Review'
+      inputs:
+        targetType: 'inline'
+        script: |
+          #region Configuration
+          $ErrorActionPreference = 'Stop'
+          
+          $token = "$(System.AccessToken)"
+          if (-not $token) {
+            Write-Host "##vso[task.logissue type=error]System.AccessToken is empty!"
+            Write-Host "Enable 'Allow scripts to access OAuth token' in pipeline settings."
+            exit 1
+          }
+          
+          $org = "$(adoOrg)"
+          $project = "$(adoProject)"
+          $repoId = "$(Build.Repository.ID)"
+          $prId = "$(System.PullRequest.PullRequestId)"
+          $targetState = "$(codeReviewState)"
+          $protectedStates = "$(protectedStates)" -split ',' | ForEach-Object { $_.Trim() }
+          
+          $base = "https://dev.azure.com/$org/$project"
+          $authHeaders = @{ Authorization = "Bearer $token" }
+          $patchHeaders = @{ 
+            Authorization = "Bearer $token"
+            "Content-Type" = "application/json-patch+json"
+          }
+          
+          Write-Host "========================================="
+          Write-Host "PR #$prId - Moving to '$targetState'"
+          Write-Host "Organization: $org"
+          Write-Host "Project: $project"
+          Write-Host "Repository: $repoId"
+          Write-Host "========================================="
+          #endregion
+          
+          #region Helper Functions
+          function Invoke-ADORestWithRetry {
+            param($Method, $Uri, $Headers, $Body, $MaxRetries = 3)
+            
+            for ($i = 1; $i -le $MaxRetries; $i++) {
+              try {
+                if ($Body) {
+                  return Invoke-RestMethod -Method $Method -Uri $Uri -Headers $Headers -Body $Body
+                } else {
+                  return Invoke-RestMethod -Method $Method -Uri $Uri -Headers $Headers
+                }
+              } catch {
+                if ($i -eq $MaxRetries) {
+                  Write-Host "##vso[task.logissue type=warning]Failed after $MaxRetries attempts: $_"
+                  throw
+                }
+                Write-Host "Retry $i/$MaxRetries after error: $($_.Exception.Message)"
+                Start-Sleep -Seconds (2 * $i)
+              }
+            }
+          }
+          #endregion
+          
+          #region Get Linked Work Items
+          Write-Host ""
+          Write-Host "🔍 Fetching work items linked to PR #$prId..."
+          
+          $wiUrl = "$base/_apis/git/repositories/$repoId/pullRequests/$prId/workitems?api-version=$(apiVersion)"
+          $wiResponse = Invoke-ADORestWithRetry -Method Get -Uri $wiUrl -Headers $authHeaders
+          
+          if (-not $wiResponse.value -or $wiResponse.value.Count -eq 0) {
+            Write-Host "⚠️ No work items linked to this PR."
+            Write-Host "💡 Tip: Link work items by mentioning them in the PR description (e.g., 'Fixes #1234')"
+            exit 0
+          }
+          
+          $workItemCount = $wiResponse.value.Count
+          Write-Host "✅ Found $workItemCount work item(s) linked to PR"
+          #endregion
+          
+          #region Process Each Work Item
+          $successCount = 0
+          $skippedCount = 0
+          $errorCount = 0
+          
+          foreach ($wiRef in $wiResponse.value) {
+            $wiId = $wiRef.id
+            Write-Host ""
+            Write-Host "📝 Processing Work Item #$wiId..."
+            
+            try {
+              # Get current work item details
+              $getUrl = "$base/_apis/wit/workitems/${wiId}?api-version=$(apiVersion)&fields=System.State,System.WorkItemType,System.Title"
+              $wi = Invoke-ADORestWithRetry -Method Get -Uri $getUrl -Headers $authHeaders
+              
+              $currentState = $wi.fields.'System.State'
+              $wiType = $wi.fields.'System.WorkItemType'
+              $title = $wi.fields.'System.Title'
+              
+              Write-Host "  Type: $wiType"
+              Write-Host "  Title: $title"
+              Write-Host "  Current State: $currentState"
+              
+              # Check if state is protected
+              if ($protectedStates -contains $currentState) {
+                Write-Host "  ⏭️ Skipped: State '$currentState' is protected"
+                $skippedCount++
+                continue
+              }
+              
+              # Check if already in target state
+              if ($currentState -eq $targetState) {
+                Write-Host "  ⏭️ Skipped: Already in '$targetState'"
+                $skippedCount++
+                continue
+              }
+              
+              # Update work item state
+              Write-Host "  ➡️ Updating to '$targetState'..."
+              
+              $patchUrl = "$base/_apis/wit/workitems/${wiId}?api-version=$(apiVersion)"
+              $patchBody = @(
+                @{
+                  op = "add"
+                  path = "/fields/System.State"
+                  value = $targetState
+                },
+                @{
+                  op = "add"
+                  path = "/fields/System.History"
+                  value = "✅ Automatically moved to <strong>$targetState</strong> when PR was created/updated.<br/><br/>📋 <a href=`"https://dev.azure.com/$org/$project/_git/$(Build.Repository.Name)/pullrequest/$prId`">PR #$prId</a><br/>👤 Requested by: $(Build.RequestedFor)<br/>🕐 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')"
+                }
+              ) | ConvertTo-Json -Depth 10
+              
+              Invoke-ADORestWithRetry -Method Patch -Uri $patchUrl -Headers $patchHeaders -Body $patchBody | Out-Null
+              
+              Write-Host "  ✅ Successfully updated to '$targetState'"
+              $successCount++
+              
+            } catch {
+              Write-Host "  ❌ Error: $($_.Exception.Message)"
+              Write-Host "##vso[task.logissue type=warning]Failed to update Work Item #$wiId"
+              $errorCount++
+            }
+          }
+          
+          Write-Host ""
+          Write-Host "========================================="
+          Write-Host "📊 Summary:"
+          Write-Host "  ✅ Successfully updated: $successCount"
+          Write-Host "  ⏭️ Skipped: $skippedCount"
+          Write-Host "  ❌ Errors: $errorCount"
+          Write-Host "========================================="
+          #endregion
+      env:
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+      continueOnError: true
+
+# =============================================================================
+# STAGE 2: Merge to develop → QA Testing State  
+# =============================================================================
+- stage: Merge_QATesting
+  displayName: '🚀 Merge → QA Testing'
+  dependsOn: []  # Independent - doesn't depend on PR stage
+  condition: |
+    and(
+      succeeded(),
+      ne(variables['Build.Reason'], 'PullRequest'),
+      eq(variables['Build.SourceBranch'], 'refs/heads/develop')
+    )
+  jobs:
+  - job: SetQATesting
+    displayName: 'Move Work Items to QA Testing'
+    steps:
+    
+    - checkout: none
+    
+    - task: PowerShell@2
+      displayName: '📋 Update Work Items to QA Testing'
+      inputs:
+        targetType: 'inline'
+        script: |
+          #region Configuration
+          $ErrorActionPreference = 'Stop'
+          
+          $token = "$(System.AccessToken)"
+          if (-not $token) {
+            Write-Host "##vso[task.logissue type=error]System.AccessToken is empty!"
+            exit 1
+          }
+          
+          $org = "$(adoOrg)"
+          $project = "$(adoProject)"
+          $buildId = "$(Build.BuildId)"
+          $targetState = "$(qaTestingState)"
+          $protectedStates = "$(protectedStates)" -split ',' | ForEach-Object { $_.Trim() }
+          
+          $base = "https://dev.azure.com/$org/$project"
+          $authHeaders = @{ Authorization = "Bearer $token" }
+          $patchHeaders = @{ 
+            Authorization = "Bearer $token"
+            "Content-Type" = "application/json-patch+json"
+          }
+          
+          Write-Host "========================================="
+          Write-Host "Merge to develop - Moving to '$targetState'"
+          Write-Host "Build ID: $buildId"
+          Write-Host "========================================="
+          #endregion
+          
+          #region Helper Functions
+          function Invoke-ADORestWithRetry {
+            param($Method, $Uri, $Headers, $Body, $MaxRetries = 3)
+            
+            for ($i = 1; $i -le $MaxRetries; $i++) {
+              try {
+                if ($Body) {
+                  return Invoke-RestMethod -Method $Method -Uri $Uri -Headers $Headers -Body $Body
+                } else {
+                  return Invoke-RestMethod -Method $Method -Uri $Uri -Headers $Headers
+                }
+              } catch {
+                if ($i -eq $MaxRetries) {
+                  Write-Host "##vso[task.logissue type=warning]Failed after $MaxRetries attempts: $_"
+                  throw
+                }
+                Write-Host "Retry $i/$MaxRetries after error: $($_.Exception.Message)"
+                Start-Sleep -Seconds (2 * $i)
+              }
+            }
+          }
+          #endregion
+          
+          #region Get Work Items from Build
+          Write-Host ""
+          Write-Host "🔍 Fetching work items associated with Build #$buildId..."
+          
+          # BETTER APPROACH: Get work items directly from build (works with all merge strategies)
+          $buildWIUrl = "$base/_apis/build/builds/$buildId/workitems?api-version=$(apiVersion)"
+          $wiResponse = Invoke-ADORestWithRetry -Method Get -Uri $buildWIUrl -Headers $authHeaders
+          
+          if (-not $wiResponse.value -or $wiResponse.value.Count -eq 0) {
+            Write-Host "⚠️ No work items associated with this build."
+            Write-Host "💡 Tip: Link work items in commits (e.g., 'Fixed #1234') or PRs"
+            exit 0
+          }
+          
+          $workItemCount = $wiResponse.value.Count
+          Write-Host "✅ Found $workItemCount work item(s) associated with build"
+          #endregion
+          
+          #region Process Each Work Item
+          $successCount = 0
+          $skippedCount = 0
+          $errorCount = 0
+          
+          foreach ($wiRef in $wiResponse.value) {
+            $wiId = $wiRef.id
+            Write-Host ""
+            Write-Host "📝 Processing Work Item #$wiId..."
+            
+            try {
+              # Get current work item details
+              $getUrl = "$base/_apis/wit/workitems/${wiId}?api-version=$(apiVersion)&fields=System.State,System.WorkItemType,System.Title,System.AssignedTo"
+              $wi = Invoke-ADORestWithRetry -Method Get -Uri $getUrl -Headers $authHeaders
+              
+              $currentState = $wi.fields.'System.State'
+              $wiType = $wi.fields.'System.WorkItemType'
+              $title = $wi.fields.'System.Title'
+              $assignedTo = $wi.fields.'System.AssignedTo'.displayName
+              
+              Write-Host "  Type: $wiType"
+              Write-Host "  Title: $title"
+              Write-Host "  Assigned To: $assignedTo"
+              Write-Host "  Current State: $currentState"
+              
+              # Check if state is protected
+              if ($protectedStates -contains $currentState) {
+                Write-Host "  ⏭️ Skipped: State '$currentState' is protected"
+                $skippedCount++
+                continue
+              }
+              
+              # Check if already in target state
+              if ($currentState -eq $targetState) {
+                Write-Host "  ⏭️ Skipped: Already in '$targetState'"
+                $skippedCount++
+                continue
+              }
+              
+              # Only move if coming from Code Review (or similar states)
+              $validPreviousStates = @("Code Review", "Committed", "Done", "Resolved")
+              if ($validPreviousStates -notcontains $currentState) {
+                Write-Host "  ⏭️ Skipped: Cannot transition from '$currentState' to '$targetState'"
+                $skippedCount++
+                continue
+              }
+              
+              # Update work item state
+              Write-Host "  ➡️ Updating to '$targetState'..."
+              
+              $buildNumber = "$(Build.BuildNumber)"
+              $requestedFor = "$(Build.RequestedFor)"
+              $repoName = "$(Build.Repository.Name)"
+              $sourceVersion = "$(Build.SourceVersion)"
+              $commitShort = $sourceVersion.Substring(0, [Math]::Min(7, $sourceVersion.Length))
+              $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC'
+              
+              $patchUrl = "$base/_apis/wit/workitems/${wiId}?api-version=$(apiVersion)"
+              $patchBody = @(
+                @{
+                  op = "add"
+                  path = "/fields/System.State"
+                  value = $targetState
+                },
+                @{
+                  op = "add"
+                  path = "/fields/System.History"
+                  value = "✅ Automatically moved to <strong>$targetState</strong> after successful deployment to QA environment.<br/><br/>📦 <a href=`"https://dev.azure.com/$org/$project/_build/results?buildId=$buildId`">Build #$buildNumber</a><br/>🚀 Environment: QA<br/>👤 Merged by: $requestedFor<br/>📝 Commit: <a href=`"https://dev.azure.com/$org/$project/_git/$repoName/commit/$sourceVersion`">$commitShort</a><br/>🕐 $timestamp"
+                }
+              ) | ConvertTo-Json -Depth 10
+              
+              Invoke-ADORestWithRetry -Method Patch -Uri $patchUrl -Headers $patchHeaders -Body $patchBody | Out-Null
+              
+              Write-Host "  ✅ Successfully updated to '$targetState'"
+              $successCount++
+              
+            } catch {
+              Write-Host "  ❌ Error: $($_.Exception.Message)"
+              Write-Host "##vso[task.logissue type=warning]Failed to update Work Item #$wiId"
+              $errorCount++
+            }
+          }
+          
+          Write-Host ""
+          Write-Host "========================================="
+          Write-Host "📊 Summary:"
+          Write-Host "  ✅ Successfully updated: $successCount"
+          Write-Host "  ⏭️ Skipped: $skippedCount"
+          Write-Host "  ❌ Errors: $errorCount"
+          Write-Host "========================================="
+          
+          if ($successCount -gt 0) {
+            Write-Host "##vso[task.complete result=Succeeded;]$successCount work items moved to QA Testing"
+          }
+          #endregion
+      env:
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+      continueOnError: true
+
+# =============================================================================
+# 🚀 Stage 3: Staging Deployment - Move to "Deployed to Staging"
+# Triggered when: Merge to release/* branch (individualCI reason)
+# =============================================================================
+- stage: Release_Staging
+  displayName: '🚀 Staging Deployment Automation'
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'IndividualCI'), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))
+  jobs:
+  - job: MoveToStaging
+    displayName: 'Move Work Items to Deployed to Staging'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: none
+    
+    - task: PowerShell@2
+      displayName: '🔄 Update Work Items to Deployed to Staging'
+      inputs:
+        targetType: 'inline'
+        pwsh: true
+        script: |
+          #region Setup
+          $ErrorActionPreference = 'Continue'
+          
+          $org = "$(adoOrg)"
+          $project = "$(adoProject)"
+          $buildId = "$(Build.BuildId)"
+          $buildNumber = "$(Build.BuildNumber)"
+          $targetState = "$(stagingState)"
+          $protectedStates = "$(protectedStates)" -split ','
+          $sourceBranch = "$(Build.SourceBranch)"
+          $releaseBranch = $sourceBranch -replace 'refs/heads/', ''
+          $requestedFor = "$(Build.RequestedFor)"
+          $sourceVersion = "$(Build.SourceVersion)"
+          $repoName = "$(Build.Repository.Name)" -replace '.*/', ''
+          
+          $base = "https://dev.azure.com/$org/$project"
+          $headers = @{
+            'Authorization' = "Bearer $env:SYSTEM_ACCESSTOKEN"
+            'Content-Type' = 'application/json-patch+json'
+          }
+          
+          # Create short commit hash
+          $commitShort = $sourceVersion.Substring(0, [Math]::Min(7, $sourceVersion.Length))
+          
+          # Get current timestamp
+          $timestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
+          
+          Write-Host "========================================="
+          Write-Host "🚀 STAGING DEPLOYMENT - Work Item Automation"
+          Write-Host "========================================="
+          Write-Host "📦 Build: #$buildNumber"
+          Write-Host "🌿 Branch: $releaseBranch"
+          Write-Host "📝 Commit: $commitShort"
+          Write-Host "🎯 Target State: $targetState"
+          Write-Host "========================================="
+          Write-Host ""
+          #endregion
+          
+          #region Get Work Items from Build
+          Write-Host "🔍 Fetching work items linked to build #$buildId..."
+          $workItemsUrl = "$base/_apis/build/builds/$buildId/workitems?api-version=$(apiVersion)"
+          
+          try {
+            $response = Invoke-RestMethod -Uri $workItemsUrl -Headers $headers -Method Get
+            $workItems = $response.value
+            
+            if ($workItems.Count -eq 0) {
+              Write-Host "ℹ️ No work items found linked to this build."
+              Write-Host "##vso[task.complete result=Succeeded;]No work items to process"
+              exit 0
+            }
+            
+            Write-Host "✅ Found $($workItems.Count) work item(s)"
+            Write-Host ""
+          } catch {
+            Write-Host "❌ Error fetching work items: $($_.Exception.Message)"
+            Write-Host "##vso[task.logissue type=error]Failed to fetch work items from build"
+            exit 1
+          }
+          #endregion
+          
+          #region Process Each Work Item
+          $successCount = 0
+          $skippedCount = 0
+          $errorCount = 0
+          
+          foreach ($wi in $workItems) {
+            $wiId = $wi.id
+            Write-Host "----------------------------------------"
+            Write-Host "Processing Work Item #$wiId"
+            
+            try {
+              # Get current state
+              $getUrl = "$base/_apis/wit/workitems/${wiId}?api-version=$(apiVersion)&fields=System.State,System.WorkItemType,System.Title"
+              $currentWI = Invoke-RestMethod -Uri $getUrl -Headers $headers -Method Get
+              
+              $currentState = $currentWI.fields.'System.State'
+              $wiType = $currentWI.fields.'System.WorkItemType'
+              $wiTitle = $currentWI.fields.'System.Title'
+              
+              Write-Host "  📋 Title: $wiTitle"
+              Write-Host "  🏷️ Type: $wiType"
+              Write-Host "  📍 Current State: $currentState"
+              
+              # Check if state is protected
+              if ($protectedStates -contains $currentState) {
+                Write-Host "  ⏭️ Skipping - State '$currentState' is protected"
+                $skippedCount++
+                continue
+              }
+              
+              # Check if already in target state
+              if ($currentState -eq $targetState) {
+                Write-Host "  ⏭️ Skipping - Already in '$targetState'"
+                $skippedCount++
+                continue
+              }
+              
+              # Update with retry logic
+              $retryCount = 0
+              $maxRetries = $(maxRetries)
+              $updated = $false
+              
+              while (-not $updated -and $retryCount -lt $maxRetries) {
+                try {
+                  $patchUrl = "$base/_apis/wit/workitems/${wiId}?api-version=$(apiVersion)"
+                  $body = @(
+                    @{
+                      op = "add"
+                      path = "/fields/System.State"
+                      value = $targetState
+                    },
+                    @{
+                      op = "add"
+                      path = "/fields/System.History"
+                      value = "✅ Automatically moved to <strong>$targetState</strong> after successful deployment to Staging environment.<br/><br/>📦 <a href=`"https://dev.azure.com/$org/$project/_build/results?buildId=$buildId`">Build #$buildNumber</a><br/>🚀 Environment: Staging<br/>🌿 Release Branch: $releaseBranch<br/>👤 Deployed by: $requestedFor<br/>📝 Commit: <a href=`"https://dev.azure.com/$org/$project/_git/$repoName/commit/$sourceVersion`">$commitShort</a><br/>🕐 $timestamp"
+                    }
+                  ) | ConvertTo-Json -Depth 10
+                  
+                  $null = Invoke-RestMethod -Uri $patchUrl -Headers $headers -Method Patch -Body $body
+                  Write-Host "  ✅ Successfully moved to '$targetState'"
+                  $successCount++
+                  $updated = $true
+                  
+                } catch {
+                  $retryCount++
+                  if ($retryCount -lt $maxRetries) {
+                    $delay = [Math]::Pow(2, $retryCount)
+                    Write-Host "  ⚠️ Attempt $retryCount failed. Retrying in $delay seconds..."
+                    Start-Sleep -Seconds $delay
+                  } else {
+                    throw
+                  }
+                }
+              }
+              
+            } catch {
+              Write-Host "  ❌ Error: $($_.Exception.Message)"
+              Write-Host "##vso[task.logissue type=warning]Failed to update Work Item #$wiId"
+              $errorCount++
+            }
+          }
+          
+          Write-Host ""
+          Write-Host "========================================="
+          Write-Host "📊 Summary:"
+          Write-Host "  ✅ Successfully updated: $successCount"
+          Write-Host "  ⏭️ Skipped: $skippedCount"
+          Write-Host "  ❌ Errors: $errorCount"
+          Write-Host "========================================="
+          
+          if ($successCount -gt 0) {
+            Write-Host "##vso[task.complete result=Succeeded;]$successCount work items moved to Deployed to Staging"
+          }
+          #endregion
+      env:
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+      continueOnError: true
+
+# =============================================================================
+# 🎯 Stage 4: Production Deployment - Move to "Deployed to Production"
+# Triggered when: Merge to main branch (individualCI reason)
+# =============================================================================
+- stage: Release_Production
+  displayName: '🎯 Production Deployment Automation'
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'IndividualCI'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: MoveToProduction
+    displayName: 'Move Work Items to Deployed to Production'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: none
+    
+    - task: PowerShell@2
+      displayName: '🔄 Update Work Items to Deployed to Production'
+      inputs:
+        targetType: 'inline'
+        pwsh: true
+        script: |
+          #region Setup
+          $ErrorActionPreference = 'Continue'
+          
+          $org = "$(adoOrg)"
+          $project = "$(adoProject)"
+          $buildId = "$(Build.BuildId)"
+          $buildNumber = "$(Build.BuildNumber)"
+          $targetState = "$(productionState)"
+          $protectedStates = "$(protectedStates)" -split ','
+          $sourceBranch = "$(Build.SourceBranch)"
+          $requestedFor = "$(Build.RequestedFor)"
+          $sourceVersion = "$(Build.SourceVersion)"
+          $repoName = "$(Build.Repository.Name)" -replace '.*/', ''
+          
+          $base = "https://dev.azure.com/$org/$project"
+          $headers = @{
+            'Authorization' = "Bearer $env:SYSTEM_ACCESSTOKEN"
+            'Content-Type' = 'application/json-patch+json'
+          }
+          
+          # Create short commit hash
+          $commitShort = $sourceVersion.Substring(0, [Math]::Min(7, $sourceVersion.Length))
+          
+          # Get current timestamp
+          $timestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
+          
+          Write-Host "========================================="
+          Write-Host "🎯 PRODUCTION DEPLOYMENT - Work Item Automation"
+          Write-Host "========================================="
+          Write-Host "📦 Build: #$buildNumber"
+          Write-Host "🌿 Branch: main"
+          Write-Host "📝 Commit: $commitShort"
+          Write-Host "🎯 Target State: $targetState"
+          Write-Host "========================================="
+          Write-Host ""
+          #endregion
+          
+          #region Get Work Items from Build
+          Write-Host "🔍 Fetching work items linked to build #$buildId..."
+          $workItemsUrl = "$base/_apis/build/builds/$buildId/workitems?api-version=$(apiVersion)"
+          
+          try {
+            $response = Invoke-RestMethod -Uri $workItemsUrl -Headers $headers -Method Get
+            $workItems = $response.value
+            
+            if ($workItems.Count -eq 0) {
+              Write-Host "ℹ️ No work items found linked to this build."
+              Write-Host "##vso[task.complete result=Succeeded;]No work items to process"
+              exit 0
+            }
+            
+            Write-Host "✅ Found $($workItems.Count) work item(s)"
+            Write-Host ""
+          } catch {
+            Write-Host "❌ Error fetching work items: $($_.Exception.Message)"
+            Write-Host "##vso[task.logissue type=error]Failed to fetch work items from build"
+            exit 1
+          }
+          #endregion
+          
+          #region Process Each Work Item
+          $successCount = 0
+          $skippedCount = 0
+          $errorCount = 0
+          
+          foreach ($wi in $workItems) {
+            $wiId = $wi.id
+            Write-Host "----------------------------------------"
+            Write-Host "Processing Work Item #$wiId"
+            
+            try {
+              # Get current state
+              $getUrl = "$base/_apis/wit/workitems/${wiId}?api-version=$(apiVersion)&fields=System.State,System.WorkItemType,System.Title"
+              $currentWI = Invoke-RestMethod -Uri $getUrl -Headers $headers -Method Get
+              
+              $currentState = $currentWI.fields.'System.State'
+              $wiType = $currentWI.fields.'System.WorkItemType'
+              $wiTitle = $currentWI.fields.'System.Title'
+              
+              Write-Host "  📋 Title: $wiTitle"
+              Write-Host "  🏷️ Type: $wiType"
+              Write-Host "  📍 Current State: $currentState"
+              
+              # Check if state is protected
+              if ($protectedStates -contains $currentState) {
+                Write-Host "  ⏭️ Skipping - State '$currentState' is protected"
+                $skippedCount++
+                continue
+              }
+              
+              # Check if already in target state
+              if ($currentState -eq $targetState) {
+                Write-Host "  ⏭️ Skipping - Already in '$targetState'"
+                $skippedCount++
+                continue
+              }
+              
+              # Update with retry logic
+              $retryCount = 0
+              $maxRetries = $(maxRetries)
+              $updated = $false
+              
+              while (-not $updated -and $retryCount -lt $maxRetries) {
+                try {
+                  $patchUrl = "$base/_apis/wit/workitems/${wiId}?api-version=$(apiVersion)"
+                  $body = @(
+                    @{
+                      op = "add"
+                      path = "/fields/System.State"
+                      value = $targetState
+                    },
+                    @{
+                      op = "add"
+                      path = "/fields/System.History"
+                      value = "🎉 Automatically moved to <strong>$targetState</strong> after successful deployment to Production environment.<br/><br/>📦 <a href=`"https://dev.azure.com/$org/$project/_build/results?buildId=$buildId`">Build #$buildNumber</a><br/>🚀 Environment: Production<br/>👤 Deployed by: $requestedFor<br/>📝 Commit: <a href=`"https://dev.azure.com/$org/$project/_git/$repoName/commit/$sourceVersion`">$commitShort</a><br/>🕐 $timestamp"
+                    }
+                  ) | ConvertTo-Json -Depth 10
+                  
+                  $null = Invoke-RestMethod -Uri $patchUrl -Headers $headers -Method Patch -Body $body
+                  Write-Host "  ✅ Successfully moved to '$targetState'"
+                  $successCount++
+                  $updated = $true
+                  
+                } catch {
+                  $retryCount++
+                  if ($retryCount -lt $maxRetries) {
+                    $delay = [Math]::Pow(2, $retryCount)
+                    Write-Host "  ⚠️ Attempt $retryCount failed. Retrying in $delay seconds..."
+                    Start-Sleep -Seconds $delay
+                  } else {
+                    throw
+                  }
+                }
+              }
+              
+            } catch {
+              Write-Host "  ❌ Error: $($_.Exception.Message)"
+              Write-Host "##vso[task.logissue type=warning]Failed to update Work Item #$wiId"
+              $errorCount++
+            }
+          }
+          
+          Write-Host ""
+          Write-Host "========================================="
+          Write-Host "📊 Summary:"
+          Write-Host "  ✅ Successfully updated: $successCount"
+          Write-Host "  ⏭️ Skipped: $skippedCount"
+          Write-Host "  ❌ Errors: $errorCount"
+          Write-Host "========================================="
+          
+          if ($successCount -gt 0) {
+            Write-Host "##vso[task.complete result=Succeeded;]$successCount work items moved to Deployed to Production"
+          }
+          #endregion
+      env:
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+      continueOnError: true

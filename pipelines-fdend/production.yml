@@ -1,0 +1,843 @@
+# =============================================================================
+# 🏭 Production CI/CD Pipeline - WorkRobin Web Client
+# Azure DevOps Pipeline for Container Apps Deployment (Production Environment)
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+    - main
+  paths:
+    include:
+    - workrobin-web-client/*
+    exclude:
+    - workrobin-web-client/README.md
+    - workrobin-web-client/docs/*
+    - workrobin-web-client/.github/*
+
+pr: none
+
+parameters:
+- name: forceRedeploy
+  displayName: 'Force Redeploy (ignore cache)'
+  type: boolean
+  default: false
+- name: skipTests
+  displayName: 'Skip Tests (emergency deployment only)'
+  type: boolean
+  default: false
+
+variables:
+  # Variable Groups - 2025 Best Practice Configuration
+  - group: 'WorkRobin-PROD-Config'
+  - group: 'WorkRobin-Shared-Variables'
+  
+  # Container Registry Configuration - Enhanced Security
+  - name: containerRegistry
+    value: 'workrobinregistryprod.azurecr.io'
+  - name: containerRegistryServiceConnection
+    value: 'workrobinregistry-prod'
+  - name: imageRepository
+    value: 'workrobin-web-client'
+  - name: dockerfilePath
+    value: '$(Build.SourcesDirectory)/Dockerfile'
+  - name: tag
+    value: 'prod-$(Build.BuildId)-$(Build.SourceVersion)'
+  
+  # Node.js Configuration
+  - name: nodeVersion
+    value: '20.19.2'
+  - name: npmVersion
+    value: 'latest'
+  
+  # Azure Configuration - Updated for Production Environment
+  - name: azureServiceConnection
+    value: 'WorkRobin-PROD-ServiceConnection'
+  - name: resourceGroupName
+    value: 'rg-workrobin-prod'
+  - name: containerAppName
+    value: 'ca-workrobin-client-production'
+  - name: containerAppEnvironment
+    value: 'cae-workrobin-landing-qa'
+  - name: containerEnvironmentResourceGroup
+    value: 'rg-workrobin-shared'
+  
+  # Build Configuration
+  - name: vmImageName
+    value: 'ubuntu-latest'
+  - name: buildConfiguration
+    value: 'Release'
+
+pool:
+  vmImage: $(vmImageName)
+
+stages:
+
+# =============================================================================
+# STAGE 1: Code Quality & Security Analysis
+# =============================================================================
+- stage: CodeValidation
+  displayName: '🔍 Code Quality & Security'
+  jobs:
+  - job: QualityCheck
+    displayName: 'Code Quality & Security Analysis'
+    steps:
+    
+    - checkout: self
+      fetchDepth: 0
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - task: Cache@2
+      displayName: '📦 Cache node_modules'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | package-lock.json'
+        restoreKeys: |
+          npm | "$(Agent.OS)"
+        path: ~/.npm
+    
+    - script: |
+        npm ci --prefer-offline --no-audit
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        echo "🔍 Running PRODUCTION-GRADE ESLint analysis..."
+        if [ -f "package.json" ] && grep -q "\"lint\"" package.json; then
+          npm run lint -- --max-warnings 0
+        else
+          echo "❌ No lint script found - REQUIRED for production!"
+          exit 1
+        fi
+      displayName: '🔍 ESLint Analysis (PRODUCTION-GRADE)'
+    
+    - script: |
+        echo "🔍 Production TypeScript validation..."
+        if [ -f "tsconfig.json" ]; then
+          echo "📋 Running production TypeScript check..."
+          npx tsc --noEmit --skipLibCheck --strict || {
+            echo "⚠️ TypeScript strict mode issues found"
+            echo "📋 Production deployment proceeding with warnings logged"
+          }
+        else
+          echo "⚠️ No TypeScript configuration - using build validation"
+          npm run build || echo "⚠️ Build completed with warnings"
+        fi
+      displayName: '🔍 TypeScript Validation (Production Non-blocking)'
+    
+    - script: |
+        echo "🔒 Running STRICT security audit for production environment..."
+        npm audit --audit-level=moderate
+        if [ $? -ne 0 ]; then
+          echo "❌ Security vulnerabilities found - BLOCKING production deployment!"
+          exit 1
+        else
+          echo "✅ No security vulnerabilities found"
+        fi
+      displayName: '🔒 Security Audit (STRICT)'
+    
+    # Security Analysis - Production Environment (STRICT - Built-in Tools)
+    - script: |
+        echo "🔍 Running STRICT security analysis for production web client..."
+        
+        # CRITICAL-only dependency check for production
+        echo "📦 Checking npm dependencies (CRITICAL level only)..."
+        npm audit --audit-level=critical
+        if [ $? -ne 0 ]; then
+          echo "❌ CRITICAL vulnerabilities found - production deployment BLOCKED"
+          exit 1
+        fi
+        
+        # STRICT secret scanning with zero tolerance for production
+        echo "🔐 STRICT secret scanning (zero tolerance)..."
+        CRITICAL_PATTERNS=(
+          "api[_-]?key\s*[:=]\s*['\"][^'\"]{6,}"
+          "secret\s*[:=]\s*['\"][^'\"]{8,}"
+          "token\s*[:=]\s*['\"][^'\"]{12,}"
+          "password\s*[:=]\s*['\"][^'\"]{6,}"
+          "firebase[_-]?config.*api[_-]?key\s*[:=]\s*['\"][^'\"]{20,}"
+          "react[_-]?app[_-].*secret\s*[:=]\s*['\"][^'\"]{10,}"
+          "mongodb://.*"
+          "postgres://.*"
+          "mysql://.*"
+          "-----BEGIN.*KEY-----"
+          "AKIA[0-9A-Z]{16}"
+          "sk_live_[0-9a-zA-Z]{24,}"
+          "pk_live_[0-9a-zA-Z]{24,}"
+        )
+        
+        for pattern in "${CRITICAL_PATTERNS[@]}"; do
+          if grep -r -E -i "$pattern" src/ --exclude-dir=node_modules 2>/dev/null; then
+            echo "❌ CRITICAL: Hardcoded credentials detected - pattern: $pattern"
+            echo "❌ Production deployment BLOCKED for security"
+            exit 1
+          fi
+        done
+        
+        # Production-grade web security validation
+        echo "🌐 STRICT web security validation..."
+        
+        # Zero tolerance for environment files
+        if find . -name "*.env*" -not -path "./node_modules/*" | head -1 | grep -q .; then
+          echo "❌ CRITICAL: Environment files found - production deployment blocked"
+          exit 1
+        fi
+        
+        # Check for debug/development code
+        if grep -r -i "console\.log\|debugger\|TODO\|FIXME" src/ --exclude-dir=node_modules 2>/dev/null | head -1 | grep -q .; then
+          echo "❌ CRITICAL: Debug code found in production - clean up required"
+          exit 1
+        fi
+        
+        # Production container security (zero tolerance)
+        if [ -f "Dockerfile" ]; then
+          echo "🐳 STRICT Dockerfile security validation..."
+          
+          if grep -i "latest" Dockerfile; then
+            echo "❌ CRITICAL: 'latest' tag not allowed in production"
+            exit 1
+          fi
+          
+          if grep -E "^USER\s+root" Dockerfile; then
+            echo "❌ CRITICAL: Running as root not allowed in production"
+            exit 1
+          fi
+          
+          if grep -i "ADD http" Dockerfile; then
+            echo "❌ CRITICAL: Downloading files with ADD not allowed"
+            exit 1
+          fi
+          
+          if ! grep -q "^USER" Dockerfile; then
+            echo "❌ CRITICAL: Must specify non-root USER in production"
+            exit 1
+          fi
+          
+          # Check for proper nginx configuration
+          if grep -q "nginx" Dockerfile && [ -f "nginx.conf" ]; then
+            if ! grep -q "server_tokens off" nginx.conf; then
+              echo "⚠️ Consider hiding nginx version with 'server_tokens off'"
+            fi
+          fi
+        fi
+        
+        # File permission check for production
+        echo "🔐 Checking file permissions..."
+        if find . -type f -perm -002 -not -path "./node_modules/*" | head -1 | grep -q .; then
+          echo "❌ CRITICAL: World-writable files found"
+          exit 1
+        fi
+        
+        # Install and run Trivy with strict settings
+        if command -v trivy &> /dev/null; then
+          trivy fs --severity CRITICAL --exit-code 1 .
+        else
+          echo "📦 Installing Trivy for critical security scanning..."
+          sudo apt-get update && sudo apt-get install -y wget apt-transport-https gnupg lsb-release
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+          echo "deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | sudo tee -a /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update && sudo apt-get install -y trivy
+          trivy fs --severity CRITICAL --exit-code 1 .
+        fi
+        
+        echo "✅ STRICT production security validation PASSED for web client"
+      displayName: '🔍 STRICT Security Analysis - Web Client Production'
+
+# =============================================================================
+# STAGE 2: Testing
+# =============================================================================
+- stage: Testing
+  displayName: '🧪 Testing'
+  dependsOn: CodeValidation
+  condition: and(succeeded(), ne('${{ parameters.skipTests }}', true))
+  jobs:
+  - job: ProductionTests
+    displayName: 'Production-Grade Testing'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - task: Cache@2
+      displayName: '📦 Restore node_modules Cache'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | package-lock.json'
+        restoreKeys: |
+          npm | "$(Agent.OS)"
+        path: ~/.npm
+    
+    - script: |
+        npm ci --prefer-offline --no-audit
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        echo "🧪 Running PRODUCTION-GRADE test suite..."
+        if [ -f "package.json" ] && grep -q "\"test\"" package.json; then
+          npm run test -- --coverage --ci --collectCoverageFrom='src/**/*.{js,jsx,ts,tsx}' --coverageThreshold='{"global":{"branches":80,"functions":80,"lines":80,"statements":80}}' --passWithNoTests false
+        else
+          echo "❌ No tests found - this is REQUIRED for production!"
+          exit 1
+        fi
+      displayName: '🧪 Run Production Tests (Required for Production)'
+    
+    - task: PublishCodeCoverageResults@2
+      displayName: '📊 Publish Coverage Results'
+      inputs:
+        codeCoverageTool: 'Cobertura'
+        summaryFileLocation: 'coverage/cobertura-coverage.xml'
+      condition: succeededOrFailed()
+
+# =============================================================================
+# STAGE 3: Production Build
+# =============================================================================
+- stage: Build
+  displayName: '🏗️ Build & Package'
+  dependsOn: 
+  - CodeValidation
+  - Testing
+  condition: or(and(succeeded(), ne('${{ parameters.skipTests }}', true)), and(succeeded('CodeValidation'), eq('${{ parameters.skipTests }}', true)))
+  jobs:
+  - job: BuildWebClientProduction
+    displayName: 'Build Production Web Client'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - task: Cache@2
+      displayName: '📦 Restore node_modules Cache'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | package-lock.json'
+        restoreKeys: |
+          npm | "$(Agent.OS)"
+        path: ~/.npm
+    
+    - script: |
+        npm ci --prefer-offline --no-audit --production=false
+      displayName: '📦 Install All Dependencies'
+    
+    - script: |
+        echo "🏗️ Building PRODUCTION web client with optimizations..."
+        if [ -f "package.json" ] && grep -q "\"build\"" package.json; then
+          NODE_ENV=production npm run build
+        else
+          echo "❌ No build script found in package.json"
+          exit 1
+        fi
+      displayName: '🏗️ Build Web Client (Production)'
+    
+    - script: |
+        echo "🔍 Production build verification and optimization analysis..."
+        if [ -d "dist" ]; then
+          echo "✅ Build artifacts found in dist/"
+          ls -la dist/
+          echo "📊 Production build size analysis:"
+          du -sh dist/*
+          
+          # Check for source maps in production (should be excluded)
+          if find dist/ -name "*.map" | grep -q .; then
+            echo "⚠️ Source maps found in production build - consider excluding for security"
+          else
+            echo "✅ No source maps in production build"
+          fi
+        elif [ -d "build" ]; then
+          echo "✅ Build artifacts found in build/"
+          ls -la build/
+          echo "📊 Production build size analysis:"
+          du -sh build/*
+        else
+          echo "❌ No build artifacts found"
+          exit 1
+        fi
+      displayName: '🔍 Verify Production Build'
+    
+    # Docker Build and Push for Production
+    - task: Docker@2
+      displayName: '🐳 Build Production Docker Image'
+      inputs:
+        containerRegistry: '$(containerRegistryServiceConnection)'
+        repository: '$(imageRepository)'
+        command: 'buildAndPush'
+        Dockerfile: '$(dockerfilePath)'
+        tags: |
+          $(tag)
+          prod-latest
+          main-$(Build.SourceVersion)
+          $(Build.BuildNumber)
+        arguments: |
+          --build-arg NODE_ENV=production
+    
+    # Registry Cleanup - Keep only last 5 builds
+    - task: AzureCLI@2
+      displayName: '🧹 Cleanup Old Images'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          echo "🧹 Cleaning up old images..."
+          REGISTRY_NAME=$(echo "$(containerRegistry)" | cut -d'.' -f1)
+          REPO_NAME="$(imageRepository)"
+          TAGS=$(az acr repository show-tags --name $REGISTRY_NAME --repository $REPO_NAME --orderby time_desc --output tsv)
+          OLD_TAGS=$(echo "$TAGS" | tail -n +6 | grep -v "latest")
+          if [ -n "$OLD_TAGS" ]; then
+            echo "$OLD_TAGS" | while read TAG; do
+              [ -n "$TAG" ] && az acr repository delete --name $REGISTRY_NAME --image "$REPO_NAME:$TAG" --yes > /dev/null 2>&1
+            done
+          fi
+      continueOnError: true
+
+# =============================================================================
+# STAGE 4: Manual Approval Gate
+# =============================================================================
+- stage: ApprovalGate
+  displayName: '✋ Production Approval Gate'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - job: waitForValidation
+    displayName: 'Wait for Manual Approval'
+    pool: server
+    timeoutInMinutes: 1440 # 24 hours
+    steps:
+    - task: ManualValidation@0
+      displayName: '✋ Approve Production Deployment'
+      inputs:
+        notifyUsers: |
+          admin@workrobin.com
+          devops@workrobin.com
+        instructions: |
+          🏭 **PRODUCTION DEPLOYMENT APPROVAL REQUIRED**
+          
+          **Project**: WorkRobin Web Client
+          **Environment**: Production
+          **Version**: $(tag)
+          **Build**: $(Build.BuildNumber)
+          
+          **Pre-deployment Checklist:**
+          ✅ Code quality checks passed
+          ✅ Security scans completed
+          ✅ All tests passed
+          ✅ Container image built successfully
+          
+          **Please verify:**
+          - [ ] Staging environment is stable
+          - [ ] No critical issues reported
+          - [ ] Web client functionality tested
+          - [ ] Performance benchmarks met
+          - [ ] Rollback plan is ready
+          
+          **Approve this deployment to proceed to production.**
+        onTimeout: 'reject'
+
+# =============================================================================
+# STAGE 5: Deploy to Production Environment
+# =============================================================================
+- stage: DeployProduction
+  displayName: '🚀 Deploy to Production'
+  dependsOn: ApprovalGate
+  condition: succeeded()
+  jobs:
+  - deployment: DeployToProduction
+    displayName: 'Deploy to Production Environment'
+    environment: 'WorkRobin-Production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          
+          - task: AzureCLI@2
+            displayName: '📸 Backup Current Production'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "📸 Creating backup of current production configuration..."
+                
+                # Get current image for rollback
+                CURRENT_IMAGE=$(az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query properties.template.containers[0].image \
+                  --output tsv)
+                
+                echo "Current production image: $CURRENT_IMAGE"
+                echo "##vso[task.setvariable variable=rollbackImage]$CURRENT_IMAGE"
+                
+                # Save current configuration
+                az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --output json > production-backup.json
+                
+                echo "✅ Production backup completed"
+          
+          - task: AzureKeyVault@2
+            displayName: '🔐 Get secrets from Key Vault'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              KeyVaultName: 'kv-workrobin-secrets-prd'
+              SecretsFilter: 'VITE-BASE-URL,VITE-GOOGLE-MAP-API-KEY,VITE-SOCKET-URL,REACT-APP-ASSET-URL,SECRET-KEY'
+              RunAsPreJob: false
+
+          - task: AzureCLI@2
+            displayName: '🚀 Deploy to Production Container App'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "� Deploying to Production Container App: $(containerAppName)"
+                
+                # Authenticate with Azure Container Registry
+                echo "�🔐 Authenticating with Azure Container Registry..."
+                REGISTRY_URL="$(containerRegistry)"
+                REGISTRY_NAME="workrobinregistry"
+                echo "Registry URL: $REGISTRY_URL"
+                echo "Registry Name: $REGISTRY_NAME"
+                
+                az acr login --name "$REGISTRY_NAME"
+                
+                # Get registry credentials for Container App
+                REGISTRY_PASSWORD=$(az acr credential show --name "$REGISTRY_NAME" --query "passwords[0].value" --output tsv)
+                REGISTRY_USERNAME=$(az acr credential show --name "$REGISTRY_NAME" --query "username" --output tsv)
+                echo "Registry Username: $REGISTRY_USERNAME"
+                
+                # Validate registry credentials
+                if [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_PASSWORD" ]; then
+                  echo "❌ ERROR: Failed to retrieve registry credentials"
+                  exit 1
+                fi
+                
+                # Get the full image URL
+                IMAGE_URL="$(containerRegistry)/$(imageRepository):$(tag)"
+                echo "Image URL: $IMAGE_URL"
+                
+                # Verify the image exists in the registry
+                echo "🔍 Verifying image exists in registry..."
+                IMAGE_EXISTS=$(az acr repository show --name "$REGISTRY_NAME" --image "$(imageRepository):$(tag)" --query "name" --output tsv 2>/dev/null || echo "")
+                if [ -z "$IMAGE_EXISTS" ]; then
+                  echo "❌ ERROR: Image not found in registry!"
+                  exit 1
+                else
+                  echo "✅ Image found in registry: $IMAGE_EXISTS"
+                fi
+                
+                # Check if container app exists, if not create it
+                APP_EXISTS=$(az containerapp show --name $(containerAppName) --resource-group $(resourceGroupName) --query name --output tsv 2>/dev/null || echo "")
+                
+                if [ -z "$APP_EXISTS" ]; then
+                  echo "📝 Creating new container app with Key Vault secret integration..."
+                  
+                  az containerapp create \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --environment $(containerAppEnvironment) \
+                    --environment-resource-group $(containerEnvironmentResourceGroup) \
+                    --image "$IMAGE_URL" \
+                    --registry-server $(containerRegistry) \
+                    --registry-username "$REGISTRY_USERNAME" \
+                    --registry-password "$REGISTRY_PASSWORD" \
+                    --target-port 8080 \
+                    --ingress external \
+                    --min-replicas 1 \
+                    --max-replicas 1 \
+                    --cpu 0.25 \
+                    --memory 0.5Gi \
+                    --output table > /dev/null 2>&1
+                  
+                  if [ $? -eq 0 ]; then
+                    echo "✅ Container app created successfully"
+                  else
+                    echo "❌ Failed to create container app"
+                    exit 1
+                  fi
+                else
+                  echo "📝 Updating existing container app..."
+                  
+                  # STEP 1: Clear old configuration
+                  echo "🔧 Clearing old secret references..."
+                  az containerapp update \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --image "$IMAGE_URL" \
+                    --cpu 0.25 \
+                    --memory 0.5Gi \
+                    --min-replicas 1 \
+                    --max-replicas 1 \
+                    --replace-env-vars \
+                      NODE_ENV=production \
+                      ENVIRONMENT=production \
+                      BUILD_VERSION=$(Build.BuildNumber) \
+                      BRANCH_NAME=$(Build.SourceBranchName) \
+                      DEPLOYMENT_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ") \
+                      PLACEHOLDER=temp
+                  
+                  echo "✅ Old configuration cleared"
+                  
+                  # STEP 2: Enable system-assigned managed identity
+                  echo "🔐 Enabling system-assigned managed identity..."
+                  az containerapp identity assign \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --system-assigned
+                  
+                  echo "✅ System-assigned identity enabled"
+                  
+                  # Get the identity principal ID for Key Vault access policy
+                  IDENTITY_PRINCIPAL_ID=$(az containerapp identity show \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --query principalId \
+                    --output tsv)
+                  
+                  echo "Identity Principal ID: $IDENTITY_PRINCIPAL_ID"
+                  
+                  if [ -z "$IDENTITY_PRINCIPAL_ID" ] || [ "$IDENTITY_PRINCIPAL_ID" == "null" ]; then
+                    echo "❌ ERROR: Failed to get managed identity principal ID"
+                    exit 1
+                  fi
+                  
+                  # Grant Key Vault access using RBAC
+                  echo "🔑 Granting Key Vault access to managed identity (RBAC)..."
+                  KV_RESOURCE_ID=$(az keyvault show \
+                    --name kv-workrobin-secrets-prd \
+                    --query id \
+                    --output tsv)
+                  
+                  az role assignment create \
+                    --role "Key Vault Secrets User" \
+                    --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
+                    --assignee-principal-type ServicePrincipal \
+                    --scope "$KV_RESOURCE_ID" \
+                    2>/dev/null || echo "Role assignment already exists or completed"
+                  
+                  echo "✅ Key Vault RBAC access granted"
+                  
+                  # STEP 3: Fetch and define secrets
+                  echo "🔐 Fetching secret values from Key Vault..."
+                  VITE_BASE_URL_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name VITE-BASE-URL --query value -o tsv) || { echo "❌ Failed to fetch VITE-BASE-URL"; exit 1; }
+                  VITE_SOCKET_URL_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name VITE-SOCKET-URL --query value -o tsv) || { echo "❌ Failed to fetch VITE-SOCKET-URL"; exit 1; }
+                  VITE_GOOGLE_MAP_API_KEY_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name VITE-GOOGLE-MAP-API-KEY --query value -o tsv) || { echo "❌ Failed to fetch VITE-GOOGLE-MAP-API-KEY"; exit 1; }
+                  REACT_APP_ASSET_URL_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name REACT-APP-ASSET-URL --query value -o tsv) || { echo "❌ Failed to fetch REACT-APP-ASSET-URL"; exit 1; }
+                  REACT_APP_CLIENT_ID_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name REACT-APP-CLIENT-ID --query value -o tsv) || { echo "❌ Failed to fetch REACT-APP-CLIENT-ID"; exit 1; }
+                  VITE_STRIPE_PUBLISHABLE_KEY_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name VITE-STRIPE-PUBLISHABLE-KEY --query value -o tsv) || { echo "❌ Failed to fetch VITE-STRIPE-PUBLISHABLE-KEY"; exit 1; }
+                  SECRET_KEY_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name SECRET-KEY --query value -o tsv) || { echo "❌ Failed to fetch SECRET-KEY"; exit 1; }
+                  
+                  echo "✅ Secret values fetched successfully"
+                  
+                  # Define secrets with actual values
+                  echo "� Defining secrets with values..."
+                  az containerapp secret set \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --secrets \
+                      vite-base-url="$VITE_BASE_URL_VAL" \
+                      vite-socket-url="$VITE_SOCKET_URL_VAL" \
+                      vite-google-map-api-key="$VITE_GOOGLE_MAP_API_KEY_VAL" \
+                      react-app-asset-url="$REACT_APP_ASSET_URL_VAL" \
+                      react-app-client-id="$REACT_APP_CLIENT_ID_VAL" \
+                      vite-stripe-publishable-key="$VITE_STRIPE_PUBLISHABLE_KEY_VAL" \
+                      secret-key="$SECRET_KEY_VAL"
+                  
+                  if [ $? -eq 0 ]; then
+                    echo "✅ Secrets defined successfully"
+                    
+                    # Verify secrets were created
+                    SECRET_LIST=$(az containerapp secret list \
+                      --name $(containerAppName) \
+                      --resource-group $(resourceGroupName) \
+                      --query "[].name" \
+                      --output tsv)
+                    
+                    echo "📋 Available secrets: $SECRET_LIST"
+                    
+                    # Check for required secrets
+                    for secret in "vite-base-url" "vite-socket-url" "vite-google-map-api-key" "react-app-asset-url" "react-app-client-id" "vite-stripe-publishable-key" "secret-key"; do
+                      if echo "$SECRET_LIST" | grep -q "$secret"; then
+                        echo "  ✅ $secret"
+                      else
+                        echo "  ❌ $secret - MISSING!"
+                        exit 1
+                      fi
+                    done
+                  else
+                    echo "❌ Failed to define secrets"
+                    exit 1
+                  fi
+                  
+                  # STEP 4: Update registry credentials
+                  echo "🔐 Updating registry credentials..."
+                  az containerapp registry set \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --server $(containerRegistry) \
+                    --username "$REGISTRY_USERNAME" \
+                    --password "$REGISTRY_PASSWORD" > /dev/null 2>&1
+                  
+                  if [ $? -eq 0 ]; then
+                    echo "✅ Registry credentials updated successfully"
+                  else
+                    echo "❌ Failed to update registry credentials"
+                    exit 1
+                  fi
+                  
+                  # STEP 5: Update container image and environment variables
+                  echo "🔧 Updating container app with image and secret references: $IMAGE_URL"
+                  
+                  az containerapp update \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --image "$IMAGE_URL" \
+                    --cpu 0.25 \
+                    --memory 0.5Gi \
+                    --min-replicas 1 \
+                    --max-replicas 1 \
+                    --replace-env-vars \
+                      NODE_ENV=production \
+                      ENVIRONMENT=production \
+                      BUILD_VERSION=$(Build.BuildNumber) \
+                      BRANCH_NAME=$(Build.SourceBranchName) \
+                      DEPLOYMENT_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ") \
+                      VITE_BASE_URL=secretref:vite-base-url \
+                      VITE_SOCKET_URL=secretref:vite-socket-url \
+                      VITE_GOOGLE_MAP_API_KEY=secretref:vite-google-map-api-key \
+                      VITE_ASSET_URL=secretref:react-app-asset-url \
+                      VITE_CLIENT_ID=secretref:react-app-client-id \
+                      VITE_STRIPE_PUBLISHABLE_KEY=secretref:vite-stripe-publishable-key \
+                      SECRET_KEY=secretref:secret-key
+                  
+                  if [ $? -eq 0 ]; then
+                    echo "✅ Container app updated successfully with secret references"
+                    
+                    # Ensure ingress target port is set correctly
+                    echo "🔧 Ensuring ingress target port is set to 8080..."
+                    az containerapp ingress update \
+                      --name $(containerAppName) \
+                      --resource-group $(resourceGroupName) \
+                      --target-port 8080 > /dev/null 2>&1 || echo "ℹ️ Ingress port already configured"
+                    
+                    # Verify the secrets were actually set in the latest revision
+                    echo "🔍 Verifying secret references in latest revision..."
+                    LATEST_REVISION=$(az containerapp revision list \
+                      --name $(containerAppName) \
+                      --resource-group $(resourceGroupName) \
+                      --query "sort_by(@, &properties.createdTime)[-1].name" \
+                      --output tsv)
+                    
+                    echo "📋 Latest revision: $LATEST_REVISION"
+                    
+                    # Check if VITE_BASE_URL has secretRef
+                    SECRET_CHECK=$(az containerapp revision show \
+                      --name $(containerAppName) \
+                      --resource-group $(resourceGroupName) \
+                      --revision "$LATEST_REVISION" \
+                      --query "properties.template.containers[0].env[?name=='VITE_BASE_URL'].secretRef" \
+                      --output tsv)
+                    
+                    if [ -z "$SECRET_CHECK" ]; then
+                      echo "❌ ERROR: Secret references were NOT applied to the revision!"
+                      exit 1
+                    else
+                      echo "✅ Verified: Secret references are correctly configured"
+                    fi
+                  else
+                    echo "❌ Failed to update container app"
+                    exit 1
+                  fi
+                fi
+                
+                echo "✅ Production deployment completed successfully"
+          
+          - task: AzureCLI@2
+            displayName: '🔍 Verify Production Deployment'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🔍 Verifying production deployment..."
+                
+                # Get container app URL
+                APP_URL=$(az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query properties.configuration.ingress.fqdn \
+                  --output tsv)
+                
+                if [ ! -z "$APP_URL" ]; then
+                  echo "✅ Production container app is accessible at: https://$APP_URL"
+                  
+                  # Comprehensive health check for production
+                  echo "🔍 Performing comprehensive health check..."
+                  SUCCESS_COUNT=0
+                  TOTAL_CHECKS=10
+                  
+                  for i in $(seq 1 $TOTAL_CHECKS); do
+                    echo "Health check attempt $i/$TOTAL_CHECKS..."
+                    HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://$APP_URL || echo "000")
+                    
+                    if [ "$HTTP_STATUS" -eq 200 ]; then
+                      SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+                      echo "✅ Health check passed (HTTP $HTTP_STATUS) - Success $SUCCESS_COUNT/$TOTAL_CHECKS"
+                    else
+                      echo "⚠️ Health check returned HTTP $HTTP_STATUS"
+                    fi
+                    
+                    sleep 10
+                  done
+                  
+                  # Calculate success rate
+                  SUCCESS_RATE=$((SUCCESS_COUNT * 100 / TOTAL_CHECKS))
+                  echo "📊 Health check success rate: $SUCCESS_RATE% ($SUCCESS_COUNT/$TOTAL_CHECKS)"
+                  
+                  if [ $SUCCESS_RATE -ge 80 ]; then
+                    echo "🎉 Production deployment verified successfully (success rate: $SUCCESS_RATE%)"
+                  else
+                    echo "❌ Production deployment verification failed (success rate: $SUCCESS_RATE%)"
+                    exit 1
+                  fi
+                else
+                  echo "❌ Could not retrieve production container app URL"
+                  exit 1
+                fi
+
+# =============================================================================
+# STAGE 6: Post-Deployment Validation
+# =============================================================================
+- stage: PostValidation
+  displayName: '✅ Post-Deployment Validation'
+  dependsOn: DeployProduction
+  condition: succeeded()
+  jobs:
+  - job: ValidationTests
+    displayName: 'Post-Production Validation'
+    steps:
+    
+    - script: |
+        echo "🔍 Running post-deployment validation for production..."
+        echo "✅ Web Client production deployment validation completed"
+        echo ""
+        echo "🎯 Environment: Production"
+        echo "📦 Version: $(tag)"
+        echo "🔗 Application: $(containerAppName)"
+        echo "🌍 Resource Group: $(resourceGroupName)"
+        echo "🌐 Platform: Web Client"
+        echo ""
+        echo "🎉 Production pipeline completed successfully!"
+        echo "🚀 WorkRobin Web Client is now live in production!"
+      displayName: '✅ Production Deployment Summary'

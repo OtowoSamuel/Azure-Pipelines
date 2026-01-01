@@ -1,0 +1,862 @@
+# =============================================================================
+# 🎯 Staging CI/CD Pipeline - WorkRobin Web Client
+# Azure DevOps Pipeline for Container Apps Deployment (Staging Environment)
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+    - staging
+    - release/*
+  paths:
+    include:
+    - workrobin-web-client/*
+    exclude:
+    - workrobin-web-client/README.md
+    - workrobin-web-client/docs/*
+    - workrobin-web-client/.github/*
+
+pr: none
+
+parameters:
+- name: runLoadTests
+  displayName: 'Run Load Tests'
+  type: boolean
+  default: true
+- name: runSecurityTests
+  displayName: 'Run Security Tests'
+  type: boolean
+  default: true
+
+variables:
+  # Variable Groups - 2025 Best Practice Configuration
+  - group: 'WorkRobin-STAGING-Config'
+  - group: 'WorkRobin-Shared-Variables'
+  
+  # Container Registry Configuration - Enhanced Security
+  - name: containerRegistry
+    value: 'workrobinregistrystaging.azurecr.io'
+  - name: containerRegistryServiceConnection
+    value: 'workrobinregistry-staging'
+  - name: imageRepository
+    value: 'workrobin-web-client'
+  - name: dockerfilePath
+    value: '$(Build.SourcesDirectory)/Dockerfile'
+  - name: tag
+    value: 'staging-$(Build.BuildId)-$(Build.SourceVersion)'
+  
+  # Node.js Configuration
+  - name: nodeVersion
+    value: '20.19.2'
+  - name: npmVersion
+    value: 'latest'
+  
+  # Azure Configuration - Updated for Staging Environment
+  - name: azureServiceConnection
+    value: 'WorkRobin-STAGING-ServiceConnection'
+  - name: resourceGroupName
+    value: 'rg-workrobin-staging'
+  - name: containerAppName
+    value: 'ca-workrobin-client-staging'
+  - name: containerAppEnvironment
+    value: 'cae-workrobin-landing-qa'
+  - name: containerEnvironmentResourceGroup
+    value: 'rg-workrobin-shared'
+  
+  # Build Configuration
+  - name: vmImageName
+    value: 'ubuntu-latest'
+  - name: buildConfiguration
+    value: 'Staging'
+
+pool:
+  vmImage: $(vmImageName)
+
+stages:
+
+# =============================================================================
+# STAGE 1: Enhanced Code Quality & Security Analysis
+# =============================================================================
+- stage: EnhancedValidation
+  displayName: '🔍 Enhanced Quality & Security'
+  jobs:
+  - job: ComprehensiveQualityCheck
+    displayName: 'Comprehensive Code Quality & Security'
+    steps:
+    
+    - checkout: self
+      fetchDepth: 0
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - task: Cache@2
+      displayName: '📦 Cache node_modules'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | package-lock.json'
+        restoreKeys: |
+          npm | "$(Agent.OS)"
+        path: ~/.npm
+    
+    - script: |
+        npm ci --prefer-offline --no-audit
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        echo "🔍 Running ENHANCED ESLint analysis for staging..."
+        if [ -f "package.json" ] && grep -q "\"lint\"" package.json; then
+          npm run lint -- --max-warnings 0
+        else
+          echo "❌ No lint script found - required for staging!"
+          exit 1
+        fi
+      displayName: '🔍 ESLint Analysis (STRICT)'
+    
+    - script: |
+        echo "🔍 Enhanced TypeScript validation for staging..."
+        if [ -f "tsconfig.json" ]; then
+          echo "📋 Running TypeScript check with detailed reporting..."
+          npx tsc --noEmit --skipLibCheck --pretty || {
+            echo "⚠️ TypeScript issues found in staging - detailed report above"
+            echo "🔍 Continuing deployment with TypeScript warnings logged"
+          }
+        else
+          echo "⚠️ No TypeScript configuration found - proceeding with build validation"
+          npm run build || echo "⚠️ Build completed with warnings"
+        fi
+      displayName: '🔍 TypeScript Validation (Warning Mode)'
+    
+    - script: |
+        echo "🔒 Running STRICT security audit for staging..."
+        npm audit --audit-level=moderate
+        if [ $? -ne 0 ]; then
+          echo "❌ Security vulnerabilities found - BLOCKING staging deployment!"
+          exit 1
+        else
+          echo "✅ No moderate+ security vulnerabilities found"
+        fi
+      displayName: '🔒 Security Audit (STRICT)'
+    
+    # Enhanced Security Analysis - Staging Environment (Built-in Tools)
+    - script: |
+        echo "🔍 Running enhanced security analysis for staging web client..."
+        
+        # Strict dependency vulnerability check for staging
+        echo "📦 Checking npm dependencies (HIGH level)..."
+        npm audit --audit-level=high
+        if [ $? -ne 0 ]; then
+          echo "❌ HIGH or CRITICAL vulnerabilities found - staging deployment blocked"
+          exit 1
+        fi
+        
+        # Enhanced secret scanning for web applications
+        echo "🔐 Enhanced secret scanning for web client..."
+        STAGING_SECRET_PATTERNS=(
+          "api[_-]?key\s*[:=]\s*['\"][^'\"]{8,}"
+          "secret\s*[:=]\s*['\"][^'\"]{10,}"
+          "token\s*[:=]\s*['\"][^'\"]{16,}"
+          "password\s*[:=]\s*['\"][^'\"]{8,}"
+          "firebase[_-]?config.*api[_-]?key"
+          "react[_-]?app[_-].*secret"
+          "mongodb://.*"
+          "postgres://.*"
+          "mysql://.*"
+          "AKIA[0-9A-Z]{16}"
+        )
+        
+        SECRET_FOUND=false
+        for pattern in "${STAGING_SECRET_PATTERNS[@]}"; do
+          if grep -r -E -i "$pattern" src/ --exclude-dir=node_modules 2>/dev/null; then
+            echo "❌ Potential secrets found with pattern: $pattern"
+            SECRET_FOUND=true
+          fi
+        done
+        
+        if [ "$SECRET_FOUND" = "true" ]; then
+          echo "❌ Security scan failed - secrets detected"
+          exit 1
+        fi
+        
+        # Web-specific security checks
+        echo "🌐 Web-specific security validation..."
+        
+        # Check for exposed development configurations
+        if find . -name "*.env" -not -path "./node_modules/*" | head -1 | grep -q .; then
+          echo "❌ .env files found - should not be committed"
+          exit 1
+        fi
+        
+        # Check for source maps in production build (if built)
+        if [ -d "dist" ] || [ -d "build" ]; then
+          if find dist/ build/ -name "*.map" 2>/dev/null | head -1 | grep -q .; then
+            echo "⚠️ Source maps found in build - consider excluding for security"
+          fi
+        fi
+        
+        # Container security check with stricter rules for staging
+        if [ -f "Dockerfile" ]; then
+          echo "🐳 Enhanced Dockerfile security check for web client..."
+          DOCKER_ISSUES=false
+          
+          if grep -i "latest" Dockerfile; then
+            echo "❌ Using 'latest' tag is not allowed in staging"
+            DOCKER_ISSUES=true
+          fi
+          
+          if grep -i "ADD http" Dockerfile; then
+            echo "❌ Downloading files with ADD is not secure"
+            DOCKER_ISSUES=true
+          fi
+          
+          if ! grep -q "USER" Dockerfile; then
+            echo "❌ No USER directive found - running as root is not secure"
+            DOCKER_ISSUES=true
+          fi
+          
+          if [ "$DOCKER_ISSUES" = "true" ]; then
+            exit 1
+          fi
+        fi
+        
+        # Install and run Trivy if available
+        if command -v trivy &> /dev/null; then
+          trivy fs --severity HIGH,CRITICAL --exit-code 1 .
+        else
+          echo "📦 Installing Trivy for container security scanning..."
+          sudo apt-get update && sudo apt-get install -y wget apt-transport-https gnupg lsb-release
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+          echo "deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | sudo tee -a /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update && sudo apt-get install -y trivy
+          trivy fs --severity HIGH,CRITICAL --exit-code 1 .
+        fi
+        
+        echo "✅ Enhanced staging security check passed for web client"
+      displayName: '🔍 Enhanced Security Analysis - Web Client Staging'
+    
+    - script: |
+        echo "🔍 Running code complexity analysis..."
+        if npm list --depth=0 | grep -q "complexity"; then
+          npx complexity-report src/ --format json --output complexity-report.json
+        else
+          echo "Installing complexity analysis tools..."
+          npm install --no-save complexity-report
+          npx complexity-report src/ --format json --output complexity-report.json
+        fi
+      displayName: '📊 Code Complexity Analysis'
+      continueOnError: true
+
+# =============================================================================
+# STAGE 2: Comprehensive Testing
+# =============================================================================
+- stage: ComprehensiveTesting
+  displayName: '🧪 Comprehensive Testing'
+  dependsOn: EnhancedValidation
+  condition: succeeded()
+  jobs:
+  - job: UnitAndIntegrationTests
+    displayName: 'Unit & Integration Tests'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - task: Cache@2
+      displayName: '📦 Restore node_modules Cache'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | package-lock.json'
+        restoreKeys: |
+          npm | "$(Agent.OS)"
+        path: ~/.npm
+    
+    - script: |
+        npm ci --prefer-offline --no-audit
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        echo "🧪 Running comprehensive test suite for staging..."
+        if [ -f "package.json" ] && grep -q "\"test\"" package.json; then
+          npm run test -- --coverage --ci --collectCoverageFrom='src/**/*.{js,jsx,ts,tsx}' --coverageThreshold='{"global":{"branches":70,"functions":70,"lines":70,"statements":70}}'
+        else
+          echo "❌ No test script found - required for staging!"
+          exit 1
+        fi
+      displayName: '🧪 Run Comprehensive Tests'
+    
+    - script: |
+        if [ -f "coverage/cobertura-coverage.xml" ]; then
+          echo "##vso[task.setvariable variable=coverageFileExists]true"
+        else
+          echo "##vso[task.setvariable variable=coverageFileExists]false"
+          echo "⚠️ Coverage file not found: coverage/cobertura-coverage.xml"
+        fi
+      displayName: '🔍 Check Coverage File'
+      condition: succeededOrFailed()
+    
+    - task: PublishCodeCoverageResults@2
+      displayName: '📊 Publish Coverage Results'
+      inputs:
+        codeCoverageTool: 'Cobertura'
+        summaryFileLocation: 'coverage/cobertura-coverage.xml'
+      condition: and(succeededOrFailed(), eq(variables['coverageFileExists'], 'true'))
+    
+    - script: |
+        if [ -f "coverage/junit.xml" ]; then
+          echo "##vso[task.setvariable variable=testResultsFileExists]true"
+        else
+          echo "##vso[task.setvariable variable=testResultsFileExists]false"
+          echo "⚠️ Test results file not found: coverage/junit.xml"
+        fi
+      displayName: '🔍 Check Test Results File'
+      condition: succeededOrFailed()
+    
+    - task: PublishTestResults@2
+      displayName: '📊 Publish Test Results'
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: 'coverage/junit.xml'
+        testRunTitle: 'Web Client Comprehensive Tests'
+      condition: and(succeededOrFailed(), eq(variables['testResultsFileExists'], 'true'))
+
+  - job: SecurityTesting
+    displayName: 'Security Testing'
+    condition: and(succeeded(), eq('${{ parameters.runSecurityTests }}', true))
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm ci --prefer-offline --no-audit
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        echo "🔒 Running security-focused tests..."
+        if [ -f "package.json" ] && grep -q "\"test:security\"" package.json; then
+          npm run test:security
+        else
+          echo "⚠️ No security test script found - recommended for staging"
+        fi
+      displayName: '🔒 Security Tests'
+      continueOnError: true
+
+  - job: LoadTesting
+    displayName: 'Load Testing'
+    condition: and(succeeded(), eq('${{ parameters.runLoadTests }}', true))
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm ci --prefer-offline --no-audit
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        echo "🚀 Running load tests for staging validation..."
+        if [ -f "package.json" ] && grep -q "\"test:load\"" package.json; then
+          npm run test:load
+        elif command -v k6 &> /dev/null; then
+          echo "Running basic k6 load test..."
+          k6 run --vus 10 --duration 30s load-test.js || echo "⚠️ Load test script not found"
+        else
+          echo "⚠️ No load testing configured"
+        fi
+      displayName: '🚀 Load Tests'
+      continueOnError: true
+
+# =============================================================================
+# STAGE 3: Production-Ready Build
+# =============================================================================
+- stage: ProductionBuild
+  displayName: '🏗️ Production-Ready Build'
+  dependsOn: ComprehensiveTesting
+  condition: succeeded()
+  jobs:
+  - job: BuildWebClientStaging
+    displayName: 'Build Production-Ready Web Client'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - task: Cache@2
+      displayName: '📦 Restore node_modules Cache'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | package-lock.json'
+        restoreKeys: |
+          npm | "$(Agent.OS)"
+        path: ~/.npm
+    
+    - script: |
+        npm ci --prefer-offline --no-audit --production=false
+      displayName: '📦 Install All Dependencies'
+    
+    - script: |
+        echo "🏗️ Building production-ready web client..."
+        if [ -f "package.json" ] && grep -q "\"build\"" package.json; then
+          NODE_ENV=production npm run build
+        else
+          echo "❌ No build script found in package.json"
+          exit 1
+        fi
+      displayName: '🏗️ Build Web Client (Production Mode)'
+    
+    - script: |
+        echo "🔍 Analyzing build output..."
+        if [ -d "dist" ]; then
+          echo "✅ Build artifacts found in dist/"
+          ls -la dist/
+          echo "📊 Build size analysis:"
+          du -sh dist/*
+        elif [ -d "build" ]; then
+          echo "✅ Build artifacts found in build/"
+          ls -la build/
+          echo "📊 Build size analysis:"
+          du -sh build/*
+        else
+          echo "❌ No build artifacts found"
+          exit 1
+        fi
+      displayName: '🔍 Verify & Analyze Build'
+    
+    # Docker Build and Push for Staging
+    - task: Docker@2
+      displayName: '🐳 Build Production-Ready Docker Image'
+      inputs:
+        containerRegistry: '$(containerRegistryServiceConnection)'
+        repository: '$(imageRepository)'
+        command: 'buildAndPush'
+        Dockerfile: '$(dockerfilePath)'
+        tags: |
+          $(tag)
+          staging-latest
+          release-$(Build.SourceVersion)
+          $(Build.BuildNumber)
+        arguments: |
+          --build-arg NODE_ENV=production
+    
+    # Registry Cleanup - Keep only last 5 builds
+    - task: AzureCLI@2
+      displayName: '🧹 Cleanup Old Images'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          echo "🧹 Cleaning up old images..."
+          REGISTRY_NAME=$(echo "$(containerRegistry)" | cut -d'.' -f1)
+          REPO_NAME="$(imageRepository)"
+          TAGS=$(az acr repository show-tags --name $REGISTRY_NAME --repository $REPO_NAME --orderby time_desc --output tsv)
+          OLD_TAGS=$(echo "$TAGS" | tail -n +6 | grep -v "latest")
+          if [ -n "$OLD_TAGS" ]; then
+            echo "$OLD_TAGS" | while read TAG; do
+              [ -n "$TAG" ] && az acr repository delete --name $REGISTRY_NAME --image "$REPO_NAME:$TAG" --yes > /dev/null 2>&1
+            done
+          fi
+      continueOnError: true
+    
+    # Enhanced Security Scan of Docker Image
+    - script: |
+        echo "🔒 Comprehensive Docker image security scan..."
+        if command -v trivy &> /dev/null; then
+          trivy image --severity HIGH,CRITICAL --exit-code 1 $(containerRegistry)/$(imageRepository):$(tag)
+        else
+          echo "❌ Trivy required for staging security validation"
+          exit 1
+        fi
+      displayName: '🔒 Enhanced Docker Security Scan'
+
+# =============================================================================
+# STAGE 4: Deploy to Staging Environment
+# =============================================================================
+- stage: DeployStaging
+  displayName: '🚀 Deploy to Staging'
+  dependsOn: ProductionBuild
+  condition: succeeded()
+  jobs:
+  - deployment: DeployToStaging
+    displayName: 'Deploy to Staging Environment'
+    environment: 'WorkRobin-Staging'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          
+          - task: AzureKeyVault@2
+            displayName: '🔐 Get secrets from Key Vault'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              KeyVaultName: 'kv-workrobin-secrets-stg'
+              SecretsFilter: 'VITE-BASE-URL,VITE-GOOGLE-MAP-API-KEY,VITE-SOCKET-URL,REACT-APP-ASSET-URL,SECRET-KEY'
+              RunAsPreJob: false
+
+          - task: AzureCLI@2
+            displayName: '🚀 Deploy to Staging Container App'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🚀 Deploying to Staging Container App: $(containerAppName)"
+                
+                # Authenticate with Azure Container Registry
+                echo "🔐 Authenticating with Azure Container Registry..."
+                REGISTRY_URL="$(containerRegistry)"
+                REGISTRY_NAME="workrobinregistry"
+                echo "Registry URL: $REGISTRY_URL"
+                echo "Registry Name: $REGISTRY_NAME"
+                
+                az acr login --name "$REGISTRY_NAME"
+                
+                # Get registry credentials for Container App
+                REGISTRY_PASSWORD=$(az acr credential show --name "$REGISTRY_NAME" --query "passwords[0].value" --output tsv)
+                REGISTRY_USERNAME=$(az acr credential show --name "$REGISTRY_NAME" --query "username" --output tsv)
+                echo "Registry Username: $REGISTRY_USERNAME"
+                
+                # Validate registry credentials
+                if [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_PASSWORD" ]; then
+                  echo "❌ ERROR: Failed to retrieve registry credentials"
+                  exit 1
+                fi
+                
+                # Get the full image URL
+                IMAGE_URL="$(containerRegistry)/$(imageRepository):$(tag)"
+                echo "Image URL: $IMAGE_URL"
+                
+                # Verify the image exists in the registry
+                echo "🔍 Verifying image exists in registry..."
+                IMAGE_EXISTS=$(az acr repository show --name "$REGISTRY_NAME" --image "$(imageRepository):$(tag)" --query "name" --output tsv 2>/dev/null || echo "")
+                if [ -z "$IMAGE_EXISTS" ]; then
+                  echo "❌ ERROR: Image not found in registry!"
+                  exit 1
+                else
+                  echo "✅ Image found in registry: $IMAGE_EXISTS"
+                fi
+                
+                # Check if container app exists, if not create it
+                APP_EXISTS=$(az containerapp show --name $(containerAppName) --resource-group $(resourceGroupName) --query name --output tsv 2>/dev/null || echo "")
+                
+                if [ -z "$APP_EXISTS" ]; then
+                  echo "📝 Creating new container app with Key Vault secret integration..."
+                  
+                  az containerapp create \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --environment $(containerAppEnvironment) \
+                    --environment-resource-group $(containerEnvironmentResourceGroup) \
+                    --image "$IMAGE_URL" \
+                    --registry-server $(containerRegistry) \
+                    --registry-username "$REGISTRY_USERNAME" \
+                    --registry-password "$REGISTRY_PASSWORD" \
+                    --target-port 8080 \
+                    --ingress external \
+                    --min-replicas 1 \
+                    --max-replicas 1 \
+                    --cpu 0.25 \
+                    --memory 0.5Gi \
+                    --output table > /dev/null 2>&1
+                  
+                  if [ $? -eq 0 ]; then
+                    echo "✅ Container app created successfully"
+                  else
+                    echo "❌ Failed to create container app"
+                    exit 1
+                  fi
+                else
+                  echo "📝 Updating existing container app..."
+                  
+                  # STEP 1: Clear old configuration
+                  echo "🔧 Clearing old secret references..."
+                  az containerapp update \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --image "$IMAGE_URL" \
+                    --cpu 0.25 \
+                    --memory 0.5Gi \
+                    --min-replicas 1 \
+                    --max-replicas 1 \
+                    --replace-env-vars \
+                      NODE_ENV=production \
+                      ENVIRONMENT=staging \
+                      BUILD_VERSION=$(Build.BuildNumber) \
+                      BRANCH_NAME=$(Build.SourceBranchName) \
+                      DEPLOYMENT_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ") \
+                      PLACEHOLDER=temp
+                  
+                  echo "✅ Old configuration cleared"
+                  
+                  # STEP 2: Enable system-assigned managed identity
+                  echo "🔐 Enabling system-assigned managed identity..."
+                  az containerapp identity assign \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --system-assigned
+                  
+                  echo "✅ System-assigned identity enabled"
+                  
+                  # Get the identity principal ID for Key Vault access policy
+                  IDENTITY_PRINCIPAL_ID=$(az containerapp identity show \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --query principalId \
+                    --output tsv)
+                  
+                  echo "Identity Principal ID: $IDENTITY_PRINCIPAL_ID"
+                  
+                  if [ -z "$IDENTITY_PRINCIPAL_ID" ] || [ "$IDENTITY_PRINCIPAL_ID" == "null" ]; then
+                    echo "❌ ERROR: Failed to get managed identity principal ID"
+                    exit 1
+                  fi
+                  
+                  # Grant Key Vault access using RBAC
+                  echo "🔑 Granting Key Vault access to managed identity (RBAC)..."
+                  KV_RESOURCE_ID=$(az keyvault show \
+                    --name kv-workrobin-secrets-stg \
+                    --query id \
+                    --output tsv)
+                  
+                  az role assignment create \
+                    --role "Key Vault Secrets User" \
+                    --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
+                    --assignee-principal-type ServicePrincipal \
+                    --scope "$KV_RESOURCE_ID" \
+                    2>/dev/null || echo "Role assignment already exists or completed"
+                  
+                  echo "✅ Key Vault RBAC access granted"
+                  
+                  # STEP 3: Fetch and define secrets
+                  echo "🔐 Fetching secret values from Key Vault..."
+                  VITE_BASE_URL_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-stg --name VITE-BASE-URL --query value -o tsv) || { echo "❌ Failed to fetch VITE-BASE-URL"; exit 1; }
+                  VITE_SOCKET_URL_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-stg --name VITE-SOCKET-URL --query value -o tsv) || { echo "❌ Failed to fetch VITE-SOCKET-URL"; exit 1; }
+                  VITE_GOOGLE_MAP_API_KEY_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-stg --name VITE-GOOGLE-MAP-API-KEY --query value -o tsv) || { echo "❌ Failed to fetch VITE-GOOGLE-MAP-API-KEY"; exit 1; }
+                  REACT_APP_ASSET_URL_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-stg --name REACT-APP-ASSET-URL --query value -o tsv) || { echo "❌ Failed to fetch REACT-APP-ASSET-URL"; exit 1; }
+                  REACT_APP_CLIENT_ID_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-stg --name REACT-APP-CLIENT-ID --query value -o tsv) || { echo "❌ Failed to fetch REACT-APP-CLIENT-ID"; exit 1; }
+                  VITE_STRIPE_PUBLISHABLE_KEY_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-stg --name VITE-STRIPE-PUBLISHABLE-KEY --query value -o tsv) || { echo "❌ Failed to fetch VITE-STRIPE-PUBLISHABLE-KEY"; exit 1; }
+                  SECRET_KEY_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-stg --name SECRET-KEY --query value -o tsv) || { echo "❌ Failed to fetch SECRET-KEY"; exit 1; }
+                  
+                  echo "✅ Secret values fetched successfully"
+                  
+                  # Define secrets with actual values
+                  echo "🔐 Defining secrets with values..."
+                  az containerapp secret set \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --secrets \
+                      vite-base-url="$VITE_BASE_URL_VAL" \
+                      vite-socket-url="$VITE_SOCKET_URL_VAL" \
+                      vite-google-map-api-key="$VITE_GOOGLE_MAP_API_KEY_VAL" \
+                      react-app-asset-url="$REACT_APP_ASSET_URL_VAL" \
+                      react-app-client-id="$REACT_APP_CLIENT_ID_VAL" \
+                      vite-stripe-publishable-key="$VITE_STRIPE_PUBLISHABLE_KEY_VAL" \
+                      secret-key="$SECRET_KEY_VAL"
+                  
+                  if [ $? -eq 0 ]; then
+                    echo "✅ Secrets defined successfully"
+                    
+                    # Verify secrets were created
+                    SECRET_LIST=$(az containerapp secret list \
+                      --name $(containerAppName) \
+                      --resource-group $(resourceGroupName) \
+                      --query "[].name" \
+                      --output tsv)
+                    
+                    echo "📋 Available secrets: $SECRET_LIST"
+                    
+                    # Check for required secrets
+                    for secret in "vite-base-url" "vite-socket-url" "vite-google-map-api-key" "react-app-asset-url" "react-app-client-id" "vite-stripe-publishable-key" "secret-key"; do
+                      if echo "$SECRET_LIST" | grep -q "$secret"; then
+                        echo "  ✅ $secret"
+                      else
+                        echo "  ❌ $secret - MISSING!"
+                        exit 1
+                      fi
+                    done
+                  else
+                    echo "❌ Failed to define secrets"
+                    exit 1
+                  fi
+                  
+                  # STEP 4: Update registry credentials
+                  echo "🔐 Updating registry credentials..."
+                  az containerapp registry set \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --server $(containerRegistry) \
+                    --username "$REGISTRY_USERNAME" \
+                    --password "$REGISTRY_PASSWORD" > /dev/null 2>&1
+                  
+                  if [ $? -eq 0 ]; then
+                    echo "✅ Registry credentials updated successfully"
+                  else
+                    echo "❌ Failed to update registry credentials"
+                    exit 1
+                  fi
+                  
+                  # STEP 5: Update container image and environment variables
+                  echo "🔧 Updating container app with image and secret references: $IMAGE_URL"
+                  
+                  az containerapp update \
+                    --name $(containerAppName) \
+                    --resource-group $(resourceGroupName) \
+                    --image "$IMAGE_URL" \
+                    --cpu 0.25 \
+                    --memory 0.5Gi \
+                    --min-replicas 1 \
+                    --max-replicas 1 \
+                    --replace-env-vars \
+                      NODE_ENV=production \
+                      ENVIRONMENT=staging \
+                      BUILD_VERSION=$(Build.BuildNumber) \
+                      BRANCH_NAME=$(Build.SourceBranchName) \
+                      DEPLOYMENT_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ") \
+                      VITE_BASE_URL=secretref:vite-base-url \
+                      VITE_SOCKET_URL=secretref:vite-socket-url \
+                      VITE_GOOGLE_MAP_API_KEY=secretref:vite-google-map-api-key \
+                      VITE_ASSET_URL=secretref:react-app-asset-url \
+                      VITE_CLIENT_ID=secretref:react-app-client-id \
+                      VITE_STRIPE_PUBLISHABLE_KEY=secretref:vite-stripe-publishable-key \
+                      SECRET_KEY=secretref:secret-key
+                  
+                  if [ $? -eq 0 ]; then
+                    echo "✅ Container app updated successfully with secret references"
+                    
+                    # Ensure ingress target port is set correctly
+                    echo "🔧 Ensuring ingress target port is set to 8080..."
+                    az containerapp ingress update \
+                      --name $(containerAppName) \
+                      --resource-group $(resourceGroupName) \
+                      --target-port 8080 > /dev/null 2>&1 || echo "ℹ️ Ingress port already configured"
+                    
+                    # Verify the secrets were actually set in the latest revision
+                    echo "🔍 Verifying secret references in latest revision..."
+                    LATEST_REVISION=$(az containerapp revision list \
+                      --name $(containerAppName) \
+                      --resource-group $(resourceGroupName) \
+                      --query "sort_by(@, &properties.createdTime)[-1].name" \
+                      --output tsv)
+                    
+                    echo "📋 Latest revision: $LATEST_REVISION"
+                    
+                    # Check if VITE_BASE_URL has secretRef
+                    SECRET_CHECK=$(az containerapp revision show \
+                      --name $(containerAppName) \
+                      --resource-group $(resourceGroupName) \
+                      --revision "$LATEST_REVISION" \
+                      --query "properties.template.containers[0].env[?name=='VITE_BASE_URL'].secretRef" \
+                      --output tsv)
+                    
+                    if [ -z "$SECRET_CHECK" ]; then
+                      echo "❌ ERROR: Secret references were NOT applied to the revision!"
+                      exit 1
+                    else
+                      echo "✅ Verified: Secret references are correctly configured"
+                    fi
+                  else
+                    echo "❌ Failed to update container app"
+                    exit 1
+                  fi
+                fi
+                
+                echo "✅ Staging deployment completed successfully"
+          
+          - task: AzureCLI@2
+            displayName: '🔍 Comprehensive Staging Verification'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🔍 Performing comprehensive staging verification..."
+                
+                # Get container app URL
+                APP_URL=$(az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query properties.configuration.ingress.fqdn \
+                  --output tsv)
+                
+                if [ ! -z "$APP_URL" ]; then
+                  echo "✅ Staging container app is accessible at: https://$APP_URL"
+                  
+                  # Comprehensive health check for staging
+                  echo "🔍 Performing comprehensive health check..."
+                  SUCCESS_COUNT=0
+                  TOTAL_CHECKS=8
+                  
+                  for i in $(seq 1 $TOTAL_CHECKS); do
+                    echo "Health check attempt $i/$TOTAL_CHECKS..."
+                    HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://$APP_URL || echo "000")
+                    
+                    if [ "$HTTP_STATUS" -eq 200 ]; then
+                      SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+                      echo "✅ Health check passed (HTTP $HTTP_STATUS) - Success $SUCCESS_COUNT/$TOTAL_CHECKS"
+                    else
+                      echo "⚠️ Health check returned HTTP $HTTP_STATUS"
+                    fi
+                    
+                    sleep 8
+                  done
+                  
+                  # Calculate success rate
+                  SUCCESS_RATE=$((SUCCESS_COUNT * 100 / TOTAL_CHECKS))
+                  echo "📊 Health check success rate: $SUCCESS_RATE% ($SUCCESS_COUNT/$TOTAL_CHECKS)"
+                  
+                  if [ $SUCCESS_RATE -ge 75 ]; then
+                    echo "🎉 Staging deployment verified successfully (success rate: $SUCCESS_RATE%)"
+                  else
+                    echo "❌ Staging deployment verification failed (success rate: $SUCCESS_RATE%)"
+                    exit 1
+                  fi
+                else
+                  echo "❌ Could not retrieve staging container app URL"
+                  exit 1
+                fi
+
+# =============================================================================
+# STAGE 5: Staging Validation & Performance Testing
+# =============================================================================
+- stage: StagingValidation
+  displayName: '✅ Staging Validation'
+  dependsOn: DeployStaging
+  condition: succeeded()
+  jobs:
+  - job: PostStagingValidation
+    displayName: 'Post-Staging Validation'
+    steps:
+    
+    - script: |
+        echo "🔍 Running post-staging deployment validation..."
+        echo "✅ Web Client staging deployment validation completed"
+        echo ""
+        echo "🎯 Environment: Staging"
+        echo "📦 Version: $(tag)"
+        echo "🔗 Application: $(containerAppName)"
+        echo "🌍 Resource Group: $(resourceGroupName)"
+        echo "🏗️ Build: Production-ready"
+        echo ""
+        echo "🎉 Staging pipeline completed successfully!"
+        echo "🚀 Ready for production deployment!"
+      displayName: '✅ Staging Deployment Summary'

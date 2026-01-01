@@ -1,0 +1,142 @@
+# =============================================================================
+# 🔒 Branch Naming Convention Validation Pipeline
+# Enforces branch naming standards for all pull requests
+# =============================================================================
+# 
+# REQUIRED NAMING CONVENTION:
+# - feature/WR-[ticket-id]-[brief-description]
+# - hotfix/WR-[ticket-id]-[brief-description]
+# - bugfix/WR-[ticket-id]-[brief-description]
+# - release/v[version]
+#
+# EXAMPLES:
+# ✓ feature/WR-123-user-authentication
+# ✓ hotfix/WR-456-payment-bug-fix
+# ✓ bugfix/WR-789-login-error
+# ✓ release/v1.2.0
+# ✗ my-feature (invalid)
+# ✗ feature/user-auth (invalid - missing WR-XXX)
+# =============================================================================
+
+name: Branch-Naming-Validation-$(Date:yyyyMMdd)$(Rev:.r)
+
+# Only trigger on PRs to develop, release/*, and main
+pr:
+  branches:
+    include:
+      - develop
+      - release/*
+      - main
+
+trigger: none
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - name: allowedPrefixes
+    value: 'feature/,hotfix/,bugfix/,release/'
+  - name: branchPattern
+    value: '^(feature|hotfix|bugfix)/WR-[0-9]+-[a-z0-9-]+$|^release/v[0-9]+\.[0-9]+\.[0-9]+$'
+
+stages:
+  - stage: ValidateBranchName
+    displayName: '🔍 Validate Branch Naming Convention'
+    jobs:
+      - job: CheckBranchName
+        displayName: 'Check Branch Name Format'
+        steps:
+          - checkout: none
+          
+          - task: PowerShell@2
+            displayName: '✓ Validate Branch Name'
+            inputs:
+              targetType: 'inline'
+              pwsh: true
+              script: |
+                # Get the source branch name from the PR
+                $sourceBranch = "$(System.PullRequest.SourceBranch)"
+                
+                # Remove refs/heads/ prefix if present
+                $branchName = $sourceBranch -replace '^refs/heads/', ''
+                
+                Write-Host "========================================="
+                Write-Host "Branch Naming Validation"
+                Write-Host "========================================="
+                Write-Host "Source Branch: $branchName"
+                Write-Host ""
+                
+                # Define the allowed patterns
+                $featurePattern = '^feature/WR-[0-9]+-[a-z0-9-]+$'
+                $hotfixPattern = '^hotfix/WR-[0-9]+-[a-z0-9-]+$'
+                $bugfixPattern = '^bugfix/WR-[0-9]+-[a-z0-9-]+$'
+                $releasePattern = '^release/v[0-9]+\.[0-9]+\.[0-9]+$'
+                
+                $isValid = $false
+                $matchedPattern = ""
+                
+                # Check against each pattern
+                if ($branchName -match $featurePattern) {
+                    $isValid = $true
+                    $matchedPattern = "Feature Branch"
+                }
+                elseif ($branchName -match $hotfixPattern) {
+                    $isValid = $true
+                    $matchedPattern = "Hotfix Branch"
+                }
+                elseif ($branchName -match $bugfixPattern) {
+                    $isValid = $true
+                    $matchedPattern = "Bugfix Branch"
+                }
+                elseif ($branchName -match $releasePattern) {
+                    $isValid = $true
+                    $matchedPattern = "Release Branch"
+                }
+                
+                if ($isValid) {
+                    Write-Host "✓ VALID: Branch name follows the convention" -ForegroundColor Green
+                    Write-Host "  Type: $matchedPattern" -ForegroundColor Green
+                    Write-Host ""
+                    Write-Host "Branch name is compliant with naming standards." -ForegroundColor Green
+                    exit 0
+                }
+                else {
+                    Write-Host "✗ INVALID: Branch name does NOT follow the convention" -ForegroundColor Red
+                    Write-Host ""
+                    Write-Host "========================================="
+                    Write-Host "Required Branch Naming Convention"
+                    Write-Host "========================================="
+                    Write-Host ""
+                    Write-Host "Feature branches:" -ForegroundColor Yellow
+                    Write-Host "  feature/WR-[ticket-id]-[description]"
+                    Write-Host "  Example: feature/WR-123-user-authentication"
+                    Write-Host ""
+                    Write-Host "Hotfix branches:" -ForegroundColor Yellow
+                    Write-Host "  hotfix/WR-[ticket-id]-[description]"
+                    Write-Host "  Example: hotfix/WR-456-payment-bug-fix"
+                    Write-Host ""
+                    Write-Host "Bugfix branches:" -ForegroundColor Yellow
+                    Write-Host "  bugfix/WR-[ticket-id]-[description]"
+                    Write-Host "  Example: bugfix/WR-789-login-error"
+                    Write-Host ""
+                    Write-Host "Release branches:" -ForegroundColor Yellow
+                    Write-Host "  release/v[major].[minor].[patch]"
+                    Write-Host "  Example: release/v1.2.0"
+                    Write-Host ""
+                    Write-Host "========================================="
+                    Write-Host "Rules:"
+                    Write-Host "========================================="
+                    Write-Host "1. Must start with: feature/, hotfix/, bugfix/, or release/"
+                    Write-Host "2. Feature/Hotfix/Bugfix must include: WR-[number]"
+                    Write-Host "3. Description must be lowercase with hyphens"
+                    Write-Host "4. Release must follow semantic versioning: v[X.Y.Z]"
+                    Write-Host ""
+                    Write-Host "Your branch: $branchName" -ForegroundColor Red
+                    Write-Host ""
+                    Write-Host "Please rename your branch to follow the convention." -ForegroundColor Red
+                    
+                    # Return error
+                    Write-Error "Branch name validation failed"
+                    exit 1
+                }
+              failOnStderr: true

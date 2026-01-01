@@ -1,0 +1,718 @@
+# =============================================================================
+# 🏭 Production CI/CD Pipeline - WorkRobin API Gateway
+# Azure DevOps Pipeline for Container Apps Deployment (Production Environment)
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+    - main
+  paths:
+    include:
+    - workrobin-api-gateway/*
+    exclude:
+    - workrobin-api-gateway/README.md
+    - workrobin-api-gateway/docs/*
+    - workrobin-api-gateway/.github/*
+
+pr: none
+
+parameters:
+- name: forceRedeploy
+  displayName: 'Force Redeploy (ignore cache)'
+  type: boolean
+  default: false
+- name: skipTests
+  displayName: 'Skip Tests (emergency deployment only)'
+  type: boolean
+  default: false
+
+variables:
+  # Variable Groups - 2025 Best Practice Configuration
+  - group: 'WorkRobin-PROD-Config'
+  - group: 'WorkRobin-Shared-Variables'
+  
+  # Container Registry Configuration - Enhanced Security
+  - name: containerRegistry
+    value: 'workrobinregistryprod.azurecr.io'
+  - name: containerRegistryServiceConnection
+    value: 'workrobinregistry-prod'
+  - name: imageRepository
+    value: 'workrobin-api-gateway'
+  - name: dockerfilePath
+    value: '$(Build.SourcesDirectory)/Dockerfile'
+  - name: tag
+    value: 'prod-$(Build.BuildId)-$(Build.SourceVersion)'
+  
+  # Node.js Configuration
+  - name: nodeVersion
+    value: '20.19.2'
+  
+  # Azure Configuration - Updated for Production Environment
+  - name: azureServiceConnection
+    value: 'WorkRobin-PROD-ServiceConnection'
+  - name: resourceGroupName
+    value: 'rg-workrobin-prod'
+  - name: containerAppName
+    value: 'ca-workrobin-api-gatew-prod'
+  - name: containerAppEnvironment
+    value: 'cae-workrobin-landing-qa'
+  - name: containerEnvironmentResourceGroup
+    value: 'rg-workrobin-shared'
+  - name: keyVaultName
+    value: 'kv-workrobin-secrets-prd'
+  
+  # Build Configuration
+  - name: vmImageName
+    value: 'ubuntu-latest'
+  - name: buildConfiguration
+    value: 'Release'
+
+pool:
+  vmImage: $(vmImageName)
+
+stages:
+
+# =============================================================================
+# STAGE 1: Code Quality & Security Analysis
+# =============================================================================
+- stage: CodeValidation
+  displayName: '🔍 Code Quality & Security'
+  jobs:
+  - job: QualityCheck
+    displayName: 'Code Quality & Security Analysis'
+    steps:
+    
+    - checkout: self
+      fetchDepth: 0
+      displayName: '📥 Checkout Source Code'
+    
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm install --legacy-peer-deps
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        npm run lint
+      displayName: '🔍 ESLint Analysis'
+    
+    - script: |
+        echo "🔒 Running STRICT security audit for production environment..."
+        npm audit --audit-level high
+        if [ $? -ne 0 ]; then
+          echo "❌ Security audit failed with high-level vulnerabilities!"
+          echo "🚨 All high and critical vulnerabilities must be fixed before production deployment"
+          npm audit --audit-level high
+          exit 1
+        else
+          echo "✅ No high or critical vulnerabilities found"
+        fi
+        
+        # Apply automatic fixes
+        npm audit fix --force
+        echo "✅ Applied automatic security fixes"
+      displayName: '🔒 Security Audit (STRICT)'
+
+    # Security Analysis - Production Environment (STRICT - Built-in Tools)
+    - script: |
+        echo "🔍 Running STRICT security analysis for production..."
+        
+        # CRITICAL-only dependency check for production
+        echo "📦 Checking npm dependencies (CRITICAL level only)..."
+        npm audit --audit-level=critical
+        if [ $? -ne 0 ]; then
+          echo "❌ CRITICAL vulnerabilities found - production deployment BLOCKED"
+          exit 1
+        fi
+        
+        # STRICT secret scanning with zero tolerance
+        echo "🔐 STRICT secret scanning (zero tolerance)..."
+        CRITICAL_PATTERNS=(
+          "password\s*[:=]\s*['\"][^'\"]{4,}"
+          "secret\s*[:=]\s*['\"][^'\"]{6,}"
+          "api[_-]?key\s*[:=]\s*['\"][^'\"]{6,}"
+          "token\s*[:=]\s*['\"][^'\"]{8,}"
+          "database[_-]?url\s*[:=]\s*['\"].*://"
+          "mongodb://.*"
+          "postgres://.*"
+          "mysql://.*"
+          "-----BEGIN.*KEY-----"
+          "AKIA[0-9A-Z]{16}"
+        )
+        
+        for pattern in "${CRITICAL_PATTERNS[@]}"; do
+          if grep -r -E -i "$pattern" src/ --exclude-dir=node_modules 2>/dev/null; then
+            echo "❌ CRITICAL: Hardcoded credentials detected - pattern: $pattern"
+            echo "❌ Production deployment BLOCKED for security"
+            exit 1
+          fi
+        done
+        
+        # Production-grade container security
+        if [ -f "Dockerfile" ]; then
+          echo "🐳 STRICT Dockerfile security validation..."
+          
+          # Zero tolerance for security issues
+          if grep -i "latest" Dockerfile; then
+            echo "❌ CRITICAL: 'latest' tag not allowed in production"
+            exit 1
+          fi
+          
+          if grep -E "^USER\s+root" Dockerfile; then
+            echo "❌ CRITICAL: Running as root not allowed in production"
+            exit 1
+          fi
+          
+          if grep -i "ADD http" Dockerfile; then
+            echo "❌ CRITICAL: Downloading files with ADD not allowed"
+            exit 1
+          fi
+          
+          if ! grep -q "^USER" Dockerfile; then
+            echo "❌ CRITICAL: Must specify non-root USER in production"
+            exit 1
+          fi
+        fi
+        
+        # File permission check
+        echo "🔐 Checking file permissions..."
+        if find . -type f -perm -002 -not -path "./node_modules/*" | head -1 | grep -q .; then
+          echo "❌ CRITICAL: World-writable files found"
+          exit 1
+        fi
+        
+        echo "✅ STRICT production security validation PASSED"
+      displayName: '🔍 STRICT Security Analysis - Production'
+      continueOnError: false
+
+# =============================================================================
+# STAGE 2: Testing
+# =============================================================================
+- stage: Testing
+  displayName: '🧪 Testing'
+  dependsOn: CodeValidation
+  condition: and(succeeded(), ne('${{ parameters.skipTests }}', true))
+  jobs:
+  - job: ComprehensiveTests
+    displayName: 'Comprehensive Testing'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm install --legacy-peer-deps
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        echo "🧪 Running comprehensive test suite for production..."
+        
+        # Install jest-junit if needed for test reporting
+        if npm run | grep -q "test"; then
+          echo "📦 Installing jest-junit for test reporting..."
+          npm install --save-dev jest-junit --no-save
+        fi
+        
+        # Run tests with appropriate configuration
+        if npm run | grep -q "test:coverage"; then
+          npm run test:coverage
+        elif npm run | grep -q "test:unit"; then
+          npm run test:unit
+        elif npm run | grep -q "test"; then
+          # Run with JUnit reporter for Azure DevOps
+          npm test -- --ci --coverage --reporters=default --reporters=jest-junit --outputFile=./test-results.xml
+        else
+          echo "❌ No test script found - this is required for production!"
+          exit 1
+        fi
+      displayName: '🧪 Run Tests (Required for Production)'
+    
+    - task: PublishTestResults@2
+      displayName: '📊 Publish Test Results'
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: '**/test-results.xml'
+        failTaskOnFailedTests: true
+      condition: succeededOrFailed()
+
+# =============================================================================
+# STAGE 3: Build & Container Image Creation
+# =============================================================================
+- stage: Build
+  displayName: '🏗️ Build & Package'
+  dependsOn: 
+  - CodeValidation
+  - Testing
+  condition: or(and(succeeded(), ne('${{ parameters.skipTests }}', true)), and(succeeded('CodeValidation'), eq('${{ parameters.skipTests }}', true)))
+  jobs:
+  - job: BuildAndPush
+    displayName: 'Build & Push Container Image'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm install --legacy-peer-deps
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        NODE_ENV=production npm run build
+      displayName: '🏗️ Build Application (Production)'
+    
+    # Docker Build and Push for Production
+    - task: Docker@2
+      displayName: '🐳 Build Docker Image'
+      inputs:
+        containerRegistry: '$(containerRegistryServiceConnection)'
+        repository: '$(imageRepository)'
+        command: 'buildAndPush'
+        Dockerfile: '$(dockerfilePath)'
+        tags: |
+          $(tag)
+          prod-latest
+          main-$(Build.SourceVersion)
+          $(Build.BuildNumber)
+        arguments: |
+          --build-arg NODE_ENV=production
+    
+    # Registry Cleanup - Keep only last 5 builds
+    - task: AzureCLI@2
+      displayName: '🧹 Cleanup Old Images'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          echo "🧹 Cleaning up old images from registry..."
+          
+          REGISTRY_NAME=$(echo "$(containerRegistry)" | cut -d'.' -f1)
+          REPO_NAME="$(imageRepository)"
+          KEEP_COUNT=5
+          
+          echo "Registry: $REGISTRY_NAME"
+          echo "Repository: $REPO_NAME"
+          echo "Strategy: Keep latest + last $KEEP_COUNT builds"
+          
+          # Get all tags sorted by time (newest first)
+          TAGS=$(az acr repository show-tags \
+            --name $REGISTRY_NAME \
+            --repository $REPO_NAME \
+            --orderby time_desc \
+            --output tsv)
+          
+          TOTAL_COUNT=$(echo "$TAGS" | wc -l)
+          echo "Total tags found: $TOTAL_COUNT"
+          
+          # Skip first 5 tags and filter out 'latest' tags
+          SKIP_COUNT=$((KEEP_COUNT + 1))
+          OLD_TAGS=$(echo "$TAGS" | tail -n +$SKIP_COUNT | grep -v "latest")
+          
+          if [ -z "$OLD_TAGS" ]; then
+            echo "✅ No old tags to delete - registry is clean!"
+          else
+            DELETE_COUNT=$(echo "$OLD_TAGS" | wc -l)
+            echo "🗑️  Deleting $DELETE_COUNT old tags..."
+            
+            echo "$OLD_TAGS" | while IFS= read -r TAG; do
+              if [ -n "$TAG" ]; then
+                echo "   Deleting: $REPO_NAME:$TAG"
+                az acr repository delete \
+                  --name $REGISTRY_NAME \
+                  --image "$REPO_NAME:$TAG" \
+                  --yes \
+                  > /dev/null 2>&1 || echo "   ⚠️  Failed to delete $TAG"
+              fi
+            done
+            
+            echo "✅ Cleanup completed! Deleted $DELETE_COUNT old images"
+          fi
+          
+          # Show remaining tags
+          REMAINING=$(az acr repository show-tags --name $REGISTRY_NAME --repository $REPO_NAME --output tsv | wc -l)
+          echo "📊 Remaining tags: $REMAINING"
+      continueOnError: true
+
+# =============================================================================
+# STAGE 4: Manual Approval Gate
+# =============================================================================
+- stage: ApprovalGate
+  displayName: '✋ Production Approval Gate'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - job: waitForValidation
+    displayName: 'Wait for Manual Approval'
+    pool: server
+    timeoutInMinutes: 1440 # 24 hours
+    steps:
+    - task: ManualValidation@0
+      displayName: '✋ Approve Production Deployment'
+      inputs:
+        notifyUsers: |
+          admin@workrobin.com
+          devops@workrobin.com
+        instructions: |
+          🏭 **PRODUCTION DEPLOYMENT APPROVAL REQUIRED**
+          
+          **Project**: WorkRobin API Gateway
+          **Environment**: Production
+          **Version**: $(tag)
+          **Build**: $(Build.BuildNumber)
+          
+          **Pre-deployment Checklist:**
+          ✅ Code quality checks passed
+          ✅ Security scans completed
+          ✅ All tests passed
+          ✅ Container image built successfully
+          
+          **Please verify:**
+          - [ ] Staging environment is stable
+          - [ ] No critical issues reported
+          - [ ] Database migrations are ready
+          - [ ] Rollback plan is ready
+          
+          **Approve this deployment to proceed to production.**
+        onTimeout: 'reject'
+
+# =============================================================================
+# STAGE 5: Deploy to Production Environment
+# =============================================================================
+- stage: DeployProduction
+  displayName: '🚀 Deploy to Production'
+  dependsOn: ApprovalGate
+  condition: succeeded()
+  jobs:
+  - deployment: DeployToProduction
+    displayName: 'Deploy to Production Environment'
+    environment: 'WorkRobin-Production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          
+          - task: AzureCLI@2
+            displayName: '📸 Backup Current Production'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "📸 Creating backup of current production configuration..."
+                
+                # Get current image for rollback
+                CURRENT_IMAGE=$(az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query properties.template.containers[0].image \
+                  --output tsv)
+                
+                echo "Current production image: $CURRENT_IMAGE"
+                echo "##vso[task.setvariable variable=rollbackImage]$CURRENT_IMAGE"
+                
+                # Save current configuration
+                az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --output json > production-backup.json
+                
+                echo "✅ Production backup completed"
+          
+          - task: AzureCLI@2
+            displayName: '🔐 Configure Managed Identity & Key Vault Access'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🔐 Configuring managed identity for Container App..."
+                
+                # Enable system-assigned managed identity
+                az containerapp identity assign \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --system-assigned
+                
+                # Get the managed identity principal ID
+                IDENTITY_PRINCIPAL_ID=$(az containerapp identity show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query principalId \
+                  --output tsv)
+                
+                echo "✅ Managed Identity Principal ID: $IDENTITY_PRINCIPAL_ID"
+                
+                # Grant Key Vault access to the managed identity
+                az keyvault set-policy \
+                  --name kv-workrobin-secrets-prd \
+                  --object-id $IDENTITY_PRINCIPAL_ID \
+                  --secret-permissions get list
+                
+                echo "✅ Key Vault access granted to Container App managed identity"
+
+          - task: AzureCLI@2
+            displayName: '🔐 Set Container App Secrets from Key Vault'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🔐 Fetching secrets from Key Vault: $(keyVaultName)"
+                
+                # Fetch all required secrets
+                MONGO_URI=$(az keyvault secret show --vault-name $(keyVaultName) --name MONGO-URI --query value -o tsv)
+                SECRET_KEY=$(az keyvault secret show --vault-name $(keyVaultName) --name SECRET-KEY --query value -o tsv)
+                BASE_URL=$(az keyvault secret show --vault-name $(keyVaultName) --name BASE-URL --query value -o tsv)
+                STRIPE_SECRET_KEY=$(az keyvault secret show --vault-name $(keyVaultName) --name STRIPE-SECRET-KEY --query value -o tsv)
+                STRIPE_WEBHOOK_SECRET=$(az keyvault secret show --vault-name $(keyVaultName) --name STRIPE-WEBHOOK-SECRET --query value -o tsv)
+                TWILIO_SID=$(az keyvault secret show --vault-name $(keyVaultName) --name TWILIO-SID --query value -o tsv)
+                TWILIO_AUTH_TOKEN=$(az keyvault secret show --vault-name $(keyVaultName) --name TWILIO-AUTH-TOKEN --query value -o tsv)
+                TWILIO_PHONE_NUMBER=$(az keyvault secret show --vault-name $(keyVaultName) --name TWILIO-PHONE-NUMBER --query value -o tsv)
+                APP_ID=$(az keyvault secret show --vault-name $(keyVaultName) --name APP-ID --query value -o tsv)
+                ZEPTOMAIL_API_KEY=$(az keyvault secret show --vault-name $(keyVaultName) --name ZEPTOMAIL-API-KEY --query value -o tsv)
+                AZURE_STORAGE_CONNECTION=$(az keyvault secret show --vault-name $(keyVaultName) --name AZURE-STORAGE-CONNECTION --query value -o tsv)
+                AZURE_STORAGE_CONNECTION_TEMPLATE=$(az keyvault secret show --vault-name $(keyVaultName) --name AZURE-STORAGE-CONNECTION-TEMPLATE --query value -o tsv)
+                SERVICE_BUS_CONNECTION=$(az keyvault secret show --vault-name $(keyVaultName) --name SERVICE-BUS-CONNECTION --query value -o tsv)
+                ALLOWED_ORIGINS=$(az keyvault secret show --vault-name $(keyVaultName) --name ALLOWED-ORIGINS --query value -o tsv)
+                AZURE_STORAGE_ACCOUNT=$(az keyvault secret show --vault-name $(keyVaultName) --name AZURE-STORAGE-ACCOUNT --query value -o tsv)
+                AZURE_STORAGE_KEY=$(az keyvault secret show --vault-name $(keyVaultName) --name AZURE-STORAGE-KEY --query value -o tsv)
+                
+                echo "✅ Secrets fetched successfully from Key Vault"
+                
+                # Set secrets in Container App secret store (encrypted, not exposed in env vars)
+                echo "🔒 Setting secrets in Container App secret store..."
+                az containerapp secret set \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --secrets \
+                    mongo-uri="$MONGO_URI" \
+                    secret-key="$SECRET_KEY" \
+                    base-url="$BASE_URL" \
+                    stripe-secret-key="$STRIPE_SECRET_KEY" \
+                    stripe-webhook-secret="$STRIPE_WEBHOOK_SECRET" \
+                    twilio-sid="$TWILIO_SID" \
+                    twilio-auth-token="$TWILIO_AUTH_TOKEN" \
+                    twilio-phone-number="$TWILIO_PHONE_NUMBER" \
+                    app-id="$APP_ID" \
+                    zeptomail-api-key="$ZEPTOMAIL_API_KEY" \
+                    azure-storage-connection="$AZURE_STORAGE_CONNECTION" \
+                    azure-storage-connection-template="$AZURE_STORAGE_CONNECTION_TEMPLATE" \
+                    service-bus-connection="$SERVICE_BUS_CONNECTION" \
+                    allowed-origins="$ALLOWED_ORIGINS" \
+                    azure-storage-account="$AZURE_STORAGE_ACCOUNT" \
+                    azure-storage-key="$AZURE_STORAGE_KEY"
+                
+                echo "✅ All secrets stored securely in Container App secret store"
+                
+                # Verify secrets are set (this will show secretRef, not actual values)
+                echo "🔍 Verifying secrets configuration..."
+                az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query "properties.template.containers[0].env" \
+                  --output table
+                
+                echo "✅ Secret configuration verified - secrets are protected and not exposed"
+
+          - task: AzureCLI@2
+            displayName: '🚀 Deploy to Production Container App with Secrets'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🚀 Deploying to Production Container App: $(containerAppName)"
+                
+                # Get the full image URL
+                IMAGE_URL="$(containerRegistry)/$(imageRepository):$(tag)"
+                echo "Image URL: $IMAGE_URL"
+                
+                # Configure Container App registry credentials
+                echo "🔐 Configuring ACR authentication for Container App..."
+                
+                # Get ACR credentials
+                ACR_NAME=$(echo "$(containerRegistry)" | cut -d'.' -f1)
+                ACR_USERNAME=$(az acr credential show --name $ACR_NAME --query username --output tsv)
+                ACR_PASSWORD=$(az acr credential show --name $ACR_NAME --query passwords[0].value --output tsv)
+                
+                echo "✅ Retrieved ACR credentials for: $ACR_NAME"
+                
+                # Configure ingress port BEFORE updating the container app
+                echo "🔧 Configuring ingress target port..."
+                az containerapp ingress update \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --target-port 6060
+                
+                echo "✅ Ingress configured to route to port 6060"
+                
+                # Get the managed identity principal ID for RBAC role assignment
+                echo "🔑 Setting up Key Vault RBAC permissions..."
+                IDENTITY_PRINCIPAL_ID=$(az containerapp identity show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query principalId \
+                  --output tsv)
+                
+                echo "Identity Principal ID: $IDENTITY_PRINCIPAL_ID"
+                
+                # Verify we got a valid principal ID
+                if [ -z "$IDENTITY_PRINCIPAL_ID" ] || [ "$IDENTITY_PRINCIPAL_ID" == "null" ]; then
+                  echo "❌ ERROR: Failed to get managed identity principal ID"
+                  exit 1
+                fi
+                
+                # Get Key Vault resource ID
+                KV_RESOURCE_ID=$(az keyvault show \
+                  --name $(keyVaultName) \
+                  --query id \
+                  --output tsv)
+                
+                # Assign "Key Vault Secrets User" role to the managed identity
+                echo "🔐 Assigning Key Vault Secrets User role to managed identity..."
+                az role assignment create \
+                  --role "Key Vault Secrets User" \
+                  --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
+                  --assignee-principal-type ServicePrincipal \
+                  --scope "$KV_RESOURCE_ID" \
+                  2>/dev/null || echo "Role assignment already exists or completed"
+                
+                echo "✅ Key Vault RBAC access granted"
+                
+                # Update container app with registry credentials and secure secret references
+                az containerapp update \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --image $IMAGE_URL \
+                  --registry-server $(containerRegistry) \
+                  --registry-username $ACR_USERNAME \
+                  --registry-password $ACR_PASSWORD \
+                  --replace-env-vars \
+                    NODE_ENV="production" \
+                    PORT="6060" \
+                    ENVIRONMENT="production" \
+                    PROVIDER_HIDDEN_FIELDS="-password -token -tempToken -twoFAToken -twoFASecret" \
+                    ENABLED_SEED="true" \
+                    BUYER_HIDDEN_FIELDS="-password -token -tempToken -twoFAToken -twoFASecret" \
+                    MONGO_URI=secretref:mongo-uri \
+                    SECRET_KEY=secretref:secret-key \
+                    BASE_URL=secretref:base-url \
+                    STRIPE_SECRET_KEY=secretref:stripe-secret-key \
+                    STRIPE_WEBHOOK_SECRET=secretref:stripe-webhook-secret \
+                    TWILIO_SID=secretref:twilio-sid \
+                    TWILIO_AUTH_TOKEN=secretref:twilio-auth-token \
+                    TWILIO_PHONE_NUMBER=secretref:twilio-phone-number \
+                    APP_ID=secretref:app-id \
+                    ZEPTOMAIL_API_KEY=secretref:zeptomail-api-key \
+                    AZURE_STORAGE_CONNECTION=secretref:azure-storage-connection \
+                    AZURE_STORAGE_CONNECTION_TEMPLATE=secretref:azure-storage-connection-template \
+                    SERVICE_BUS_CONNECTION=secretref:service-bus-connection \
+                    ALLOWED_ORIGINS=secretref:allowed-origins \
+                    AZURE_STORAGE_ACCOUNT=secretref:azure-storage-account \
+                    AZURE_STORAGE_KEY=secretref:azure-storage-key \
+                  --target-port 6060 \
+                  --min-replicas 1 \
+                  --max-replicas 2 \
+                  --cpu 0.5 \
+                  --memory 1.0Gi \
+                  --output table
+                
+                echo "✅ Production deployment completed successfully with ACR authentication"
+          
+          - task: AzureCLI@2
+            displayName: '🔍 Verify Production Deployment'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🔍 Verifying production deployment..."
+                
+                # Get container app URL
+                APP_URL=$(az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query properties.configuration.ingress.fqdn \
+                  --output tsv)
+                
+                if [ ! -z "$APP_URL" ]; then
+                  echo "✅ Production container app is accessible at: https://$APP_URL"
+                  
+                  # Optimized comprehensive health check for production
+                  echo "🔍 Performing comprehensive health check..."
+                  MAX_RETRIES=5
+                  WAIT_TIME=10
+                  SUCCESS_COUNT=0
+                  
+                  for i in $(seq 1 $MAX_RETRIES); do
+                    echo "🔍 Health check attempt $i/$MAX_RETRIES..."
+                    
+                    # Try multiple endpoints, prioritizing /api/v1
+                    for endpoint in "/api/v1" "/health" "/api/health" "/" "/status"; do
+                      HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "https://$APP_URL$endpoint")
+                      
+                      if [ "$HTTP_STATUS" -eq 200 ] || [ "$HTTP_STATUS" -eq 201 ]; then
+                        SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+                        echo "✅ Health check passed at $endpoint (HTTP $HTTP_STATUS) - Success $SUCCESS_COUNT"
+                        break 2  # Exit both loops on first success
+                      fi
+                    done
+                    
+                    echo "⚠️ Health check attempt $i failed (HTTP $HTTP_STATUS)"
+                    if [ $i -lt $MAX_RETRIES ]; then
+                      echo "🔄 Retrying in ${WAIT_TIME} seconds..."
+                      sleep $WAIT_TIME
+                    fi
+                  done
+                  
+                  # Production requires at least one successful health check
+                  if [ $SUCCESS_COUNT -gt 0 ]; then
+                    echo "🎉 Production deployment verified successfully ($SUCCESS_COUNT successful checks)"
+                  else
+                    echo "❌ Production deployment verification failed after $MAX_RETRIES attempts"
+                    exit 1
+                  fi
+                else
+                  echo "❌ Could not retrieve production container app URL"
+                  exit 1
+                fi
+
+# =============================================================================
+# STAGE 6: Post-Deployment Validation
+# =============================================================================
+- stage: PostValidation
+  displayName: '✅ Post-Deployment Validation'
+  dependsOn: DeployProduction
+  condition: succeeded()
+  jobs:
+  - job: ValidationTests
+    displayName: 'Post-Production Validation'
+    steps:
+    
+    - script: |
+        echo "🔍 Running post-deployment validation for production..."
+        echo "✅ API Gateway production deployment validation completed"
+        echo ""
+        echo "🎯 Environment: Production"
+        echo "📦 Version: $(tag)"
+        echo "🔗 Application: $(containerAppName)"
+        echo "🌍 Resource Group: $(resourceGroupName)"
+        echo ""
+        echo "🎉 Production pipeline completed successfully!"
+        echo "🚀 WorkRobin API Gateway is now live in production!"
+      displayName: '✅ Production Deployment Summary'

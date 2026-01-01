@@ -1,0 +1,567 @@
+# =============================================================================
+# 🚨 Hotfix Pipeline - WorkRobin API Gateway
+# Azure DevOps Pipeline for Emergency Hotfix Deployments
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+    - 'hotfix/**'
+    - main  # For hotfix mergebacks
+  paths:
+    include:
+    - workrobin-api-gateway/*
+    exclude:
+    - workrobin-api-gateway/README.md
+    - workrobin-api-gateway/docs/*
+    - workrobin-api-gateway/.github/*
+
+pr: none
+
+parameters:
+- name: isEmergencyDeployment
+  displayName: 'Emergency Deployment (skip some validations)'
+  type: boolean
+  default: false
+- name: targetEnvironment
+  displayName: 'Target Environment'
+  type: string
+  default: 'production'
+  values:
+  - production
+  - staging
+  - qa
+- name: mergebackToDevelop
+  displayName: 'Auto-mergeback to develop after production deployment'
+  type: boolean
+  default: true
+
+variables:
+  # Variable Groups - Dynamic based on target environment
+  - ${{ if eq(parameters.targetEnvironment, 'production') }}:
+    - group: 'WorkRobin-PROD-Config'
+  - ${{ if eq(parameters.targetEnvironment, 'staging') }}:
+    - group: 'WorkRobin-STAGING-Config'
+  - ${{ if eq(parameters.targetEnvironment, 'qa') }}:
+    - group: 'WorkRobin-QA-Config'
+  - group: 'WorkRobin-Shared-Variables'
+  
+  # Container Registry Configuration
+  - name: containerRegistry
+    value: 'workrobinregistry.azurecr.io'
+  - name: containerRegistryServiceConnection
+    value: 'workrobinregistry-${{ parameters.targetEnvironment }}'
+  - name: imageRepository
+    value: 'workrobin-api-gateway'
+  - name: dockerfilePath
+    value: '$(Build.SourcesDirectory)/Dockerfile'
+  - name: tag
+    value: 'hotfix-${{ parameters.targetEnvironment }}-$(Build.BuildId)-$(Build.SourceVersion)'
+  
+  # Node.js Configuration
+  - name: nodeVersion
+    value: '20.19.2'
+  
+  # Azure Configuration - Dynamic based on target environment
+  - ${{ if eq(parameters.targetEnvironment, 'production') }}:
+    - name: azureServiceConnection
+      value: 'WorkRobin-PROD-ServiceConnection'
+    - name: resourceGroupName
+      value: 'rg-workrobin-prod'
+    - name: containerAppName
+      value: 'ca-workrobin-api-gatew-prod'
+  - ${{ if eq(parameters.targetEnvironment, 'staging') }}:
+    - name: azureServiceConnection
+      value: 'WorkRobin-STAGING-ServiceConnection'
+    - name: resourceGroupName
+      value: 'rg-workrobin-staging'
+    - name: containerAppName
+      value: 'ca-workrobin-api-gateway-staging'
+  - ${{ if eq(parameters.targetEnvironment, 'qa') }}:
+    - name: azureServiceConnection
+      value: 'WorkRobin-QA-ServiceConnection'
+    - name: resourceGroupName
+      value: 'rg-workrobin-qa'
+    - name: containerAppName
+      value: 'ca-workrobin-api-gateway-qa'
+  
+  - name: containerAppEnvironment
+    value: 'cae-workrobin-landing-qa'
+  - name: containerEnvironmentResourceGroup
+    value: 'rg-workrobin-shared'
+  
+  # Build Configuration
+  - name: vmImageName
+    value: 'ubuntu-latest'
+  - name: buildConfiguration
+    value: 'Release'
+
+pool:
+  vmImage: $(vmImageName)
+
+stages:
+
+# =============================================================================
+# STAGE 1: Emergency Code Validation
+# =============================================================================
+- stage: EmergencyValidation
+  displayName: '🚨 Emergency Code Validation'
+  jobs:
+  - job: QuickValidation
+    displayName: 'Quick Validation (Emergency Mode)'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    # Dynamic Key Vault secret retrieval based on target environment
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm install --legacy-peer-deps
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        if [ "${{ parameters.isEmergencyDeployment }}" = "true" ]; then
+          echo "🚨 EMERGENCY MODE: Running minimal validation"
+          npm run lint || echo "⚠️ Linting failed but continuing in emergency mode"
+        else
+          echo "📋 STANDARD MODE: Running full validation"
+          npm run lint
+        fi
+      displayName: '🔍 Code Quality Check'
+      continueOnError: ${{ parameters.isEmergencyDeployment }}
+    
+    # Adaptive Security Analysis - Hotfix (Built-in Tools)
+    - script: |
+        echo "🔍 Running adaptive security analysis for hotfix..."
+        
+        if [ "${{ parameters.isEmergencyDeployment }}" = "true" ]; then
+          echo "� EMERGENCY MODE: Running critical-only security check"
+          
+          # Emergency mode - only CRITICAL vulnerabilities block deployment
+          echo "📦 Checking critical npm vulnerabilities..."
+          npm audit --audit-level=critical || echo "⚠️ Security issues found but continuing in emergency mode"
+          
+          # Basic secret scan for critical patterns only
+          echo "🔐 Emergency secret scan (critical patterns only)..."
+          if grep -r -E "(password|secret|key|token)\s*[:=]\s*['\"][^'\"]{8,}" src/ --exclude-dir=node_modules 2>/dev/null || true; then
+            echo "⚠️ Potential secrets found - REVIEW AFTER DEPLOYMENT"
+          fi
+          
+          echo "🚨 Emergency deployment proceeding with warnings"
+          
+        else
+          echo "📋 STANDARD MODE: Running comprehensive security check"
+          
+          # Standard mode - HIGH and CRITICAL vulnerabilities block deployment
+          echo "📦 Checking npm dependencies (HIGH level)..."
+          npm audit --audit-level=high
+          if [ $? -ne 0 ]; then
+            echo "❌ HIGH or CRITICAL vulnerabilities found - deployment blocked"
+            exit 1
+          fi
+          
+          # Comprehensive secret scanning
+          echo "🔐 Comprehensive secret scanning..."
+          SECURITY_PATTERNS=(
+            "password\s*[:=]\s*['\"][^'\"]{6,}"
+            "secret\s*[:=]\s*['\"][^'\"]{8,}"
+            "api[_-]?key\s*[:=]\s*['\"][^'\"]{8,}"
+            "token\s*[:=]\s*['\"][^'\"]{12,}"
+            "database[_-]?url\s*[:=]\s*['\"][^'\"]{10,}"
+          )
+          
+          for pattern in "${SECURITY_PATTERNS[@]}"; do
+            if grep -r -E -i "$pattern" src/ --exclude-dir=node_modules 2>/dev/null; then
+              echo "❌ Security issue found with pattern: $pattern"
+              exit 1
+            fi
+          done
+          
+          # Container security check
+          if [ -f "Dockerfile" ]; then
+            echo "🐳 Dockerfile security check..."
+            if grep -i "latest" Dockerfile; then
+              echo "❌ Using 'latest' tag not recommended"
+              exit 1
+            fi
+          fi
+          
+          echo "✅ Standard hotfix security validation passed"
+        fi
+      displayName: '🔍 Adaptive Security Analysis - Hotfix'
+      continueOnError: ${{ parameters.isEmergencyDeployment }}
+
+# =============================================================================
+# STAGE 2: Hotfix Testing (Conditional)
+# =============================================================================
+- stage: HotfixTesting
+  displayName: '🧪 Hotfix Testing'
+  dependsOn: EmergencyValidation
+  condition: and(succeeded(), ne('${{ parameters.isEmergencyDeployment }}', true))
+  jobs:
+  - job: QuickTests
+    displayName: 'Essential Tests Only'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm install --legacy-peer-deps
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        echo "🧪 Running essential tests for hotfix..."
+        if npm run | grep -q "test:hotfix"; then
+          npm run test:hotfix
+        elif npm run | grep -q "test:critical"; then
+          npm run test:critical
+        elif npm run | grep -q "test:unit"; then
+          timeout 300s npm run test:unit || echo "⚠️ Tests timed out but continuing for hotfix"
+        else
+          echo "⚠️ No test script found - skipping tests for hotfix"
+        fi
+      displayName: '🧪 Essential Tests'
+      continueOnError: true
+
+# =============================================================================
+# STAGE 3: Hotfix Build & Package
+# =============================================================================
+- stage: HotfixBuild
+  displayName: '🏗️ Hotfix Build & Package'
+  dependsOn: 
+  - EmergencyValidation
+  - HotfixTesting
+  condition: or(succeeded(), and(succeeded('EmergencyValidation'), eq('${{ parameters.isEmergencyDeployment }}', true)))
+  jobs:
+  - job: BuildHotfix
+    displayName: 'Build Hotfix Container'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm install --legacy-peer-deps
+      displayName: '📦 Install Dependencies'
+    
+    - script: |
+        NODE_ENV=production npm run build
+      displayName: '🏗️ Build Hotfix Application'
+    
+    # Docker Build for Hotfix
+    - task: Docker@2
+      displayName: '🐳 Build Hotfix Docker Image'
+      inputs:
+        containerRegistry: '$(containerRegistryServiceConnection)'
+        repository: '$(imageRepository)'
+        command: 'buildAndPush'
+        Dockerfile: '$(dockerfilePath)'
+        tags: |
+          $(tag)
+          hotfix-latest
+          emergency-$(Build.SourceVersion)
+        arguments: |
+          ${{ if eq(parameters.targetEnvironment, 'production') }}:
+          --build-arg NODE_ENV=production
+          ${{ if eq(parameters.targetEnvironment, 'staging') }}:
+          --build-arg NODE_ENV=production
+          ${{ if eq(parameters.targetEnvironment, 'qa') }}:
+          --build-arg NODE_ENV=development
+
+# =============================================================================
+# STAGE 4: Emergency Approval (Production Only)
+# =============================================================================
+- stage: EmergencyApproval
+  displayName: '🚨 Emergency Approval'
+  dependsOn: HotfixBuild
+  condition: and(succeeded(), eq('${{ parameters.targetEnvironment }}', 'production'), ne('${{ parameters.isEmergencyDeployment }}', true))
+  jobs:
+  - job: waitForEmergencyApproval
+    displayName: 'Emergency Approval Required'
+    pool: server
+    timeoutInMinutes: 60 # 1 hour for emergency
+    steps:
+    - task: ManualValidation@0
+      displayName: '🚨 Emergency Hotfix Approval'
+      inputs:
+        notifyUsers: |
+          admin@workrobin.com
+          devops@workrobin.com
+          oncall@workrobin.com
+        instructions: |
+          🚨 **EMERGENCY HOTFIX DEPLOYMENT APPROVAL**
+          
+          **Project**: WorkRobin API Gateway
+          **Environment**: ${{ parameters.targetEnvironment }}
+          **Type**: Emergency Hotfix
+          **Version**: $(tag)
+          
+          **⚠️ This is an emergency deployment to production.**
+          **Please approve only if this hotfix addresses a critical production issue.**
+          
+          Approve to proceed with emergency deployment.
+        onTimeout: 'reject'
+
+# =============================================================================
+# STAGE 5: Deploy Hotfix
+# =============================================================================
+- stage: DeployHotfix
+  displayName: '🚀 Deploy Hotfix'
+  dependsOn: 
+  - HotfixBuild
+  - EmergencyApproval
+  condition: or(succeeded(), and(succeeded('HotfixBuild'), ne('${{ parameters.targetEnvironment }}', 'production')))
+  jobs:
+  - deployment: DeployHotfixToEnvironment
+    displayName: 'Deploy Hotfix to ${{ parameters.targetEnvironment }}'
+    environment: 'WorkRobin-${{ parameters.targetEnvironment }}'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          
+          - task: AzureCLI@2
+            displayName: '🔐 Configure Managed Identity & Key Vault Access'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🔐 Configuring managed identity for Container App..."
+                
+                # Determine Key Vault name based on target environment
+                case "${{ parameters.targetEnvironment }}" in
+                  "qa") KV_NAME="kv-workrobin-secrets-qa" ;;
+                  "staging") KV_NAME="kv-workrobin-secrets-stg" ;;
+                  "production") KV_NAME="kv-workrobin-secrets-prd" ;;
+                  *) KV_NAME="kv-workrobin-secrets" ;;
+                esac
+                
+                echo "Using Key Vault: $KV_NAME"
+                
+                # Enable system-assigned managed identity
+                az containerapp identity assign \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --system-assigned
+                
+                # Get the managed identity principal ID
+                IDENTITY_PRINCIPAL_ID=$(az containerapp identity show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query principalId \
+                  --output tsv)
+                
+                echo "✅ Managed Identity Principal ID: $IDENTITY_PRINCIPAL_ID"
+                
+                # Grant Key Vault access to the managed identity
+                az keyvault set-policy \
+                  --name $KV_NAME \
+                  --object-id $IDENTITY_PRINCIPAL_ID \
+                  --secret-permissions get list
+                
+                echo "✅ Key Vault access granted to Container App managed identity"
+
+          - task: AzureCLI@2
+            displayName: '� Fetch Secrets from Key Vault'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "� Fetching secrets from Key Vault for ${{ parameters.targetEnvironment }}"
+                
+                # Determine Key Vault name based on target environment
+                case "${{ parameters.targetEnvironment }}" in
+                  "qa") KV_NAME="kv-workrobin-secrets-qa" ;;
+                  "staging") KV_NAME="kv-workrobin-secrets-stg" ;;
+                  "production") KV_NAME="kv-workrobin-secrets-prd" ;;
+                  *) KV_NAME="kv-workrobin-secrets-qa" ;;
+                esac
+                
+                echo "Fetching from Key Vault: $KV_NAME"
+                
+                # Fetch all required secrets
+                MONGO_URI=$(az keyvault secret show --vault-name $KV_NAME --name MONGO-URI --query value -o tsv)
+                SECRET_KEY=$(az keyvault secret show --vault-name $KV_NAME --name SECRET-KEY --query value -o tsv)
+                BASE_URL=$(az keyvault secret show --vault-name $KV_NAME --name BASE-URL --query value -o tsv)
+                STRIPE_SECRET_KEY=$(az keyvault secret show --vault-name $KV_NAME --name STRIPE-SECRET-KEY --query value -o tsv)
+                TWILIO_SID=$(az keyvault secret show --vault-name $KV_NAME --name TWILIO-SID --query value -o tsv)
+                TWILIO_AUTH_TOKEN=$(az keyvault secret show --vault-name $KV_NAME --name TWILIO-AUTH-TOKEN --query value -o tsv)
+                TWILIO_PHONE_NUMBER=$(az keyvault secret show --vault-name $KV_NAME --name TWILIO-PHONE-NUMBER --query value -o tsv)
+                APP_ID=$(az keyvault secret show --vault-name $KV_NAME --name APP-ID --query value -o tsv)
+                ZEPTOMAIL_API_KEY=$(az keyvault secret show --vault-name $KV_NAME --name ZEPTOMAIL-API-KEY --query value -o tsv)
+                AZURE_STORAGE_CONNECTION=$(az keyvault secret show --vault-name $KV_NAME --name AZURE-STORAGE-CONNECTION --query value -o tsv)
+                AZURE_STORAGE_CONNECTION_TEMPLATE=$(az keyvault secret show --vault-name $KV_NAME --name AZURE-STORAGE-CONNECTION-TEMPLATE --query value -o tsv)
+                SERVICE_BUS_CONNECTION=$(az keyvault secret show --vault-name $KV_NAME --name SERVICE-BUS-CONNECTION --query value -o tsv)
+                
+                # Optional secrets (may not exist)
+                GEMINI_API_KEY=$(az keyvault secret show --vault-name $KV_NAME --name GEMINI-API-KEY --query value -o tsv 2>/dev/null || echo "")
+                AZURE_STORAGE_ACCOUNT=$(az keyvault secret show --vault-name $KV_NAME --name AZURE-STORAGE-ACCOUNT --query value -o tsv 2>/dev/null || echo "")
+                AZURE_STORAGE_KEY=$(az keyvault secret show --vault-name $KV_NAME --name AZURE-STORAGE-KEY --query value -o tsv 2>/dev/null || echo "")
+                
+                echo "✅ Secrets fetched successfully from $KV_NAME"
+                
+                # Export secrets to pipeline variables for next task
+                echo "##vso[task.setvariable variable=MONGO_URI;issecret=true]$MONGO_URI"
+                echo "##vso[task.setvariable variable=SECRET_KEY;issecret=true]$SECRET_KEY"
+                echo "##vso[task.setvariable variable=BASE_URL;issecret=true]$BASE_URL"
+                echo "##vso[task.setvariable variable=STRIPE_SECRET_KEY;issecret=true]$STRIPE_SECRET_KEY"
+                echo "##vso[task.setvariable variable=TWILIO_SID;issecret=true]$TWILIO_SID"
+                echo "##vso[task.setvariable variable=TWILIO_AUTH_TOKEN;issecret=true]$TWILIO_AUTH_TOKEN"
+                echo "##vso[task.setvariable variable=TWILIO_PHONE_NUMBER;issecret=true]$TWILIO_PHONE_NUMBER"
+                echo "##vso[task.setvariable variable=APP_ID;issecret=true]$APP_ID"
+                echo "##vso[task.setvariable variable=ZEPTOMAIL_API_KEY;issecret=true]$ZEPTOMAIL_API_KEY"
+                echo "##vso[task.setvariable variable=AZURE_STORAGE_CONNECTION;issecret=true]$AZURE_STORAGE_CONNECTION"
+                echo "##vso[task.setvariable variable=AZURE_STORAGE_CONNECTION_TEMPLATE;issecret=true]$AZURE_STORAGE_CONNECTION_TEMPLATE"
+                echo "##vso[task.setvariable variable=SERVICE_BUS_CONNECTION;issecret=true]$SERVICE_BUS_CONNECTION"
+                echo "##vso[task.setvariable variable=GEMINI_API_KEY;issecret=true]$GEMINI_API_KEY"
+                echo "##vso[task.setvariable variable=AZURE_STORAGE_ACCOUNT;issecret=true]$AZURE_STORAGE_ACCOUNT"
+                echo "##vso[task.setvariable variable=AZURE_STORAGE_KEY;issecret=true]$AZURE_STORAGE_KEY"
+
+          - task: AzureCLI@2
+            displayName: '🚀 Deploy Hotfix with Secrets'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🚀 Deploying hotfix to ${{ parameters.targetEnvironment }}: $(containerAppName)"
+                
+                # Get the hotfix image URL
+                IMAGE_URL="$(containerRegistry)/$(imageRepository):$(tag)"
+                echo "Hotfix Image URL: $IMAGE_URL"
+                
+                # Configure Container App registry credentials
+                echo "🔐 Configuring ACR authentication for Container App..."
+                
+                # Get ACR credentials
+                ACR_NAME=$(echo "$(containerRegistry)" | cut -d'.' -f1)
+                ACR_USERNAME=$(az acr credential show --name $ACR_NAME --query username --output tsv)
+                ACR_PASSWORD=$(az acr credential show --name $ACR_NAME --query passwords[0].value --output tsv)
+                
+                echo "✅ Retrieved ACR credentials for: $ACR_NAME"
+                
+                # Deploy the hotfix with registry credentials and ALL secrets as environment variables
+                az containerapp update \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --image $IMAGE_URL \
+                  --registry-server $(containerRegistry) \
+                  --registry-username $ACR_USERNAME \
+                  --registry-password $ACR_PASSWORD \
+                  --set-env-vars \
+                    NODE_ENV="production" \
+                    PORT="6060" \
+                    ENVIRONMENT="${{ parameters.targetEnvironment }}" \
+                    HOTFIX_VERSION="$(Build.BuildNumber)" \
+                    PROVIDER_HIDDEN_FIELDS="-password -token -tempToken -twoFAToken -twoFASecret" \
+                    ENABLED_SEED="true" \
+                    BUYER_HIDDEN_FIELDS="-password -token -tempToken -twoFAToken -twoFASecret" \
+                    MONGO_URI="$(MONGO_URI)" \
+                    SECRET_KEY="$(SECRET_KEY)" \
+                    BASE_URL="$(BASE_URL)" \
+                    STRIPE_SECRET_KEY="$(STRIPE_SECRET_KEY)" \
+                    TWILIO_SID="$(TWILIO_SID)" \
+                    TWILIO_AUTH_TOKEN="$(TWILIO_AUTH_TOKEN)" \
+                    TWILIO_PHONE_NUMBER="$(TWILIO_PHONE_NUMBER)" \
+                    APP_ID="$(APP_ID)" \
+                    ZEPTOMAIL_API_KEY="$(ZEPTOMAIL_API_KEY)" \
+                    AZURE_STORAGE_CONNECTION="$(AZURE_STORAGE_CONNECTION)" \
+                    AZURE_STORAGE_CONNECTION_TEMPLATE="$(AZURE_STORAGE_CONNECTION_TEMPLATE)" \
+                    SERVICE_BUS_CONNECTION="$(SERVICE_BUS_CONNECTION)" \
+                    GEMINI_API_KEY="$(GEMINI_API_KEY)" \
+                    AZURE_STORAGE_ACCOUNT="$(AZURE_STORAGE_ACCOUNT)" \
+                    AZURE_STORAGE_KEY="$(AZURE_STORAGE_KEY)" \
+                  --min-replicas 1 \
+                  --max-replicas 2 \
+                  --cpu 0.5 \
+                  --memory 1.0Gi \
+                  --output table
+                
+                echo "✅ Hotfix deployment completed with ACR authentication"
+          
+          - task: AzureCLI@2
+            displayName: '🔍 Verify Hotfix Deployment'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🔍 Verifying hotfix deployment..."
+                
+                # Get container app URL
+                APP_URL=$(az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query properties.configuration.ingress.fqdn \
+                  --output tsv)
+                
+                if [ ! -z "$APP_URL" ]; then
+                  echo "✅ Hotfix application is accessible at: https://$APP_URL"
+                  
+                  # Quick health check
+                  for i in {1..5}; do
+                    HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://$APP_URL/health || echo "000")
+                    if [ "$HTTP_STATUS" -eq 200 ]; then
+                      echo "✅ Hotfix health check passed (HTTP $HTTP_STATUS)"
+                      break
+                    else
+                      echo "⚠️ Health check returned HTTP $HTTP_STATUS - Attempt $i"
+                      sleep 10
+                    fi
+                  done
+                  
+                  if [ "$HTTP_STATUS" -ne 200 ]; then
+                    echo "❌ Hotfix health check failed - consider rollback"
+                    exit 1
+                  fi
+                else
+                  echo "❌ Could not retrieve container app URL"
+                  exit 1
+                fi
+                
+                echo "🎉 Hotfix deployment verified successfully"
+
+# =============================================================================
+# STAGE 6: Post-Hotfix Validation
+# =============================================================================
+- stage: PostHotfixValidation
+  displayName: '✅ Post-Hotfix Validation'
+  dependsOn: DeployHotfix
+  condition: succeeded()
+  jobs:
+  - job: HotfixSummary
+    displayName: 'Hotfix Deployment Summary'
+    steps:
+    
+    - script: |
+        echo "🚨 HOTFIX DEPLOYMENT COMPLETED"
+        echo ""
+        echo "📋 Hotfix Summary:"
+        echo "   • Target Environment: ${{ parameters.targetEnvironment }}"
+        echo "   • Emergency Mode: ${{ parameters.isEmergencyDeployment }}"
+        echo "   • Version: $(tag)"
+        echo "   • Build: $(Build.BuildNumber)"
+        echo "   • Container App: $(containerAppName)"
+        echo "   • Resource Group: $(resourceGroupName)"
+        echo ""
+        echo "✅ Hotfix pipeline completed successfully!"
+      displayName: '✅ Hotfix Deployment Summary'

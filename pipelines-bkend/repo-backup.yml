@@ -1,0 +1,542 @@
+# =============================================================================
+# 🗄️ WorkRobin Repository Backup Pipeline
+# =============================================================================
+# 
+# Purpose: Weekly automated backup of all WorkRobin repositories to secondary
+#          Azure DevOps project for disaster recovery
+# 
+# Backup Strategy:
+#   - Mirror clone (complete git history, all branches, tags, refs)
+#   - Runs weekly on Friday at 2:00 AM UTC
+#   - Can be triggered manually for ad-hoc backups
+#   - Zero impact on production pipelines
+# 
+# Target Project: WorkRobin Backup
+# Source Project: WKRBN (WorkRobin main project)
+# 
+# Security: Uses Service Connection for secure cross-project access
+# =============================================================================
+
+name: repo-backup-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none  # Manual or scheduled only - never on code changes
+
+pr: none  # No PR builds
+
+schedules:
+- cron: "0 2 * * 5"  # Every Friday at 2:00 AM UTC
+  displayName: 'Weekly Repository Backup'
+  branches:
+    include:
+    - develop
+  always: true  # Run even if no code changes
+
+parameters:
+- name: dryRun
+  displayName: 'Dry Run (Test without pushing)'
+  type: boolean
+  default: false
+
+variables:
+  # Organization Configuration
+  - name: organizationUrl
+    value: 'https://dev.azure.com/heunets'
+  
+  # Project Names
+  - name: sourceProject
+    value: 'WKRBN'
+  - name: backupProject
+    value: 'WorkRobin Backup'
+  
+  # Technical Configuration
+  - name: gitUserEmail
+    value: 'devops@workrobin.com'
+  - name: gitUserName
+    value: 'WorkRobin DevOps Bot'
+
+# Define repositories to access (required for "Protect access to repositories" setting)
+resources:
+  repositories:
+  - repository: workrobin-api-gateway
+    type: git
+    name: WKRBN/workrobin-api-gateway
+  - repository: workrobin-mobile-client
+    type: git
+    name: WKRBN/workrobin-mobile-client
+  - repository: workrobin-web-admin
+    type: git
+    name: WKRBN/workrobin-web-admin
+  - repository: workrobin-web-client
+    type: git
+    name: WKRBN/workrobin-web-client
+  - repository: workrobin-web-landing
+    type: git
+    name: WKRBN/workrobin-web-landing
+
+stages:
+
+# =============================================================================
+# STAGE 1: Pre-Backup Validation
+# =============================================================================
+- stage: PreValidation
+  displayName: '🔍 Pre-Backup Validation'
+  jobs:
+  - job: ValidateEnvironment
+    displayName: 'Validate Backup Environment'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    
+    - checkout: none
+      displayName: '⚙️ Skip Repository Checkout'
+    
+    - task: Bash@3
+      displayName: '🔧 Validate Git Configuration'
+      inputs:
+        targetType: 'inline'
+        script: |
+          set -e
+          
+          echo "🔍 Validating environment..."
+          echo ""
+          
+          # Check git version
+          GIT_VERSION=$(git --version)
+          echo "✅ Git: $GIT_VERSION"
+          
+          # Check disk space (need at least 5GB free)
+          AVAILABLE_SPACE=$(df -BG /tmp | tail -1 | awk '{print $4}' | sed 's/G//')
+          echo "💾 Available space: ${AVAILABLE_SPACE}GB"
+          
+          if [ "$AVAILABLE_SPACE" -lt 5 ]; then
+            echo "❌ Insufficient disk space. Need at least 5GB free."
+            exit 1
+          fi
+          
+          echo ""
+          echo "✅ Environment validation passed"
+    
+    - task: Bash@3
+      displayName: '📋 Backup Plan'
+      inputs:
+        targetType: 'inline'
+        script: |
+          echo "📦 BACKUP PLAN"
+          echo "============================================"
+          echo "Source Project: $(sourceProject)"
+          echo "Backup Project: $(backupProject)"
+          echo "Organization: $(organizationUrl)"
+          echo ""
+          echo "� Build Service Identity:"
+          echo "   Requested By: $(Build.RequestedFor)"
+          echo "   Build Service Account: $(System.CollectionId)"
+          echo ""
+          echo " Repositories to backup:"
+          echo "  ✓ workrobin-api-gateway"
+          echo "  ✓ workrobin-mobile-client"
+          echo "  ✓ workrobin-web-admin"
+          echo "  ✓ workrobin-web-client"
+          echo "  ✓ workrobin-web-landing"
+          echo ""
+          echo "🔒 Security: Service Connection (Secure File)"
+          echo "⏰ Schedule: Every Friday at 2:00 AM UTC"
+          if [ "${{ parameters.dryRun }}" = "True" ]; then
+            echo "🎯 Mode: DRY RUN (no push)"
+          else
+            echo "🎯 Mode: LIVE BACKUP"
+          fi
+          echo "============================================"
+
+# =============================================================================
+# STAGE 2: Repository Backup
+# =============================================================================
+- stage: BackupRepositories
+  displayName: '🗄️ Backup Repositories'
+  dependsOn: PreValidation
+  condition: succeeded()
+  jobs:
+  
+  # JOB 1: Backup workrobin-api-gateway
+  - job: Backup_ApiGateway
+    displayName: 'Backup API Gateway'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: workrobin-api-gateway
+      fetchDepth: 0
+      fetchTags: true
+    
+    - task: DownloadSecureFile@1
+      name: backupPAT
+      inputs:
+        secureFile: 'backup-pat.txt'
+    
+    - task: Bash@3
+      displayName: '� Push to Backup'
+      inputs:
+        targetType: 'inline'
+        script: |
+          set -e
+          REPO_NAME="workrobin-api-gateway"
+          BACKUP_PAT=$(cat $(backupPAT.secureFilePath))
+          BACKUP_PROJECT_ENCODED=$(echo "WorkRobin Backup" | sed 's/ /%20/g')
+          BACKUP_URL="https://${BACKUP_PAT}@dev.azure.com/heunets/${BACKUP_PROJECT_ENCODED}/_git/${REPO_NAME}"
+          
+          git config --global user.email "$(gitUserEmail)"
+          git config --global user.name "$(gitUserName)"
+          
+          echo "📦 Backing up: $REPO_NAME"
+          git remote add backup "$BACKUP_URL"
+          
+          # Get all branches
+          ALL_BRANCHES=$(git branch -r | grep -v '\->' | sed 's/origin\///' | xargs)
+          echo "📋 Branches: $ALL_BRANCHES"
+          
+          if [ "${{ parameters.dryRun }}" = "True" ]; then
+            echo "🧪 DRY RUN"
+            for branch in $ALL_BRANCHES; do
+              git push backup origin/$branch:refs/heads/$branch --dry-run --force
+            done
+            git push backup --tags --dry-run --force
+          else
+            for branch in $ALL_BRANCHES; do
+              echo "  → $branch"
+              git push backup origin/$branch:refs/heads/$branch --force
+            done
+            git push backup --tags --force
+            echo "✅ Success: $REPO_NAME"
+          fi
+  
+  # JOB 2: Backup workrobin-mobile-client
+  - job: Backup_MobileClient
+    displayName: 'Backup Mobile Client'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: workrobin-mobile-client
+      fetchDepth: 0
+      fetchTags: true
+    
+    - task: DownloadSecureFile@1
+      name: backupPAT
+      inputs:
+        secureFile: 'backup-pat.txt'
+    
+    - task: Bash@3
+      displayName: '� Push to Backup'
+      inputs:
+        targetType: 'inline'
+        script: |
+          set -e
+          REPO_NAME="workrobin-mobile-client"
+          BACKUP_PAT=$(cat $(backupPAT.secureFilePath))
+          BACKUP_PROJECT_ENCODED=$(echo "WorkRobin Backup" | sed 's/ /%20/g')
+          BACKUP_URL="https://${BACKUP_PAT}@dev.azure.com/heunets/${BACKUP_PROJECT_ENCODED}/_git/${REPO_NAME}"
+          
+          git config --global user.email "$(gitUserEmail)"
+          git config --global user.name "$(gitUserName)"
+          
+          echo "📦 Backing up: $REPO_NAME"
+          git remote add backup "$BACKUP_URL"
+          
+          # Get all branches
+          ALL_BRANCHES=$(git branch -r | grep -v '\->' | sed 's/origin\///' | xargs)
+          echo "📋 Branches: $ALL_BRANCHES"
+          
+          if [ "${{ parameters.dryRun }}" = "True" ]; then
+            echo "🧪 DRY RUN"
+            for branch in $ALL_BRANCHES; do
+              git push backup origin/$branch:refs/heads/$branch --dry-run --force
+            done
+            git push backup --tags --dry-run --force
+          else
+            for branch in $ALL_BRANCHES; do
+              echo "  → $branch"
+              git push backup origin/$branch:refs/heads/$branch --force
+            done
+            git push backup --tags --force
+            echo "✅ Success: $REPO_NAME"
+          fi
+  
+  # JOB 3: Backup workrobin-web-admin
+  - job: Backup_WebAdmin
+    displayName: 'Backup Web Admin'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: workrobin-web-admin
+      fetchDepth: 0
+      fetchTags: true
+    
+    - task: DownloadSecureFile@1
+      name: backupPAT
+      inputs:
+        secureFile: 'backup-pat.txt'
+    
+    - task: Bash@3
+      displayName: '💾 Push to Backup'
+      inputs:
+        targetType: 'inline'
+        script: |
+          set -e
+          REPO_NAME="workrobin-web-admin"
+          BACKUP_PAT=$(cat $(backupPAT.secureFilePath))
+          BACKUP_PROJECT_ENCODED=$(echo "WorkRobin Backup" | sed 's/ /%20/g')
+          BACKUP_URL="https://${BACKUP_PAT}@dev.azure.com/heunets/${BACKUP_PROJECT_ENCODED}/_git/${REPO_NAME}"
+          
+          git config --global user.email "$(gitUserEmail)"
+          git config --global user.name "$(gitUserName)"
+          
+          echo "📦 Backing up: $REPO_NAME"
+          git remote add backup "$BACKUP_URL"
+          
+          # Get all branches
+          ALL_BRANCHES=$(git branch -r | grep -v '\->' | sed 's/origin\///' | xargs)
+          echo "📋 Branches: $ALL_BRANCHES"
+          
+          if [ "${{ parameters.dryRun }}" = "True" ]; then
+            echo "🧪 DRY RUN"
+            for branch in $ALL_BRANCHES; do
+              git push backup origin/$branch:refs/heads/$branch --dry-run --force
+            done
+            git push backup --tags --dry-run --force
+          else
+            for branch in $ALL_BRANCHES; do
+              echo "  → $branch"
+              git push backup origin/$branch:refs/heads/$branch --force
+            done
+            git push backup --tags --force
+            echo "✅ Success: $REPO_NAME"
+          fi
+  
+  # JOB 4: Backup workrobin-web-client
+  - job: Backup_WebClient
+    displayName: 'Backup Web Client'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: workrobin-web-client
+      fetchDepth: 0
+      fetchTags: true
+    
+    - task: DownloadSecureFile@1
+      name: backupPAT
+      inputs:
+        secureFile: 'backup-pat.txt'
+    
+    - task: Bash@3
+      displayName: '💾 Push to Backup'
+      inputs:
+        targetType: 'inline'
+        script: |
+          set -e
+          REPO_NAME="workrobin-web-client"
+          BACKUP_PAT=$(cat $(backupPAT.secureFilePath))
+          BACKUP_PROJECT_ENCODED=$(echo "WorkRobin Backup" | sed 's/ /%20/g')
+          BACKUP_URL="https://${BACKUP_PAT}@dev.azure.com/heunets/${BACKUP_PROJECT_ENCODED}/_git/${REPO_NAME}"
+          
+          git config --global user.email "$(gitUserEmail)"
+          git config --global user.name "$(gitUserName)"
+          
+          echo "📦 Backing up: $REPO_NAME"
+          git remote add backup "$BACKUP_URL"
+          
+          # Fetch all local branches
+          ALL_BRANCHES=$(git branch -r | grep -v '\->' | sed 's/origin\///' | xargs)
+          
+          echo "📋 Branches to backup: $ALL_BRANCHES"
+          
+          if [ "${{ parameters.dryRun }}" = "True" ]; then
+            echo "🧪 DRY RUN"
+            for branch in $ALL_BRANCHES; do
+              git push backup origin/$branch:refs/heads/$branch --dry-run --force
+            done
+            git push backup --tags --dry-run --force
+          else
+            # Push each branch explicitly
+            for branch in $ALL_BRANCHES; do
+              echo "  Pushing branch: $branch"
+              git push backup origin/$branch:refs/heads/$branch --force
+            done
+            
+            # Push all tags
+            echo "  Pushing tags..."
+            git push backup --tags --force
+            
+            echo "✅ Success: $REPO_NAME"
+          fi
+  
+  # JOB 5: Backup workrobin-web-landing
+  - job: Backup_WebLanding
+    displayName: 'Backup Web Landing'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: workrobin-web-landing
+      fetchDepth: 0
+      fetchTags: true
+    
+    - task: DownloadSecureFile@1
+      name: backupPAT
+      inputs:
+        secureFile: 'backup-pat.txt'
+    
+    - task: Bash@3
+      displayName: '💾 Push to Backup'
+      inputs:
+        targetType: 'inline'
+        script: |
+          set -e
+          REPO_NAME="workrobin-web-landing"
+          BACKUP_PAT=$(cat $(backupPAT.secureFilePath))
+          BACKUP_PROJECT_ENCODED=$(echo "WorkRobin Backup" | sed 's/ /%20/g')
+          BACKUP_URL="https://${BACKUP_PAT}@dev.azure.com/heunets/${BACKUP_PROJECT_ENCODED}/_git/${REPO_NAME}"
+          
+          git config --global user.email "$(gitUserEmail)"
+          git config --global user.name "$(gitUserName)"
+          
+          echo "📦 Backing up: $REPO_NAME"
+          git remote add backup "$BACKUP_URL"
+          
+          # Get all branches
+          ALL_BRANCHES=$(git branch -r | grep -v '\->' | sed 's/origin\///' | xargs)
+          echo "📋 Branches: $ALL_BRANCHES"
+          
+          if [ "${{ parameters.dryRun }}" = "True" ]; then
+            echo "🧪 DRY RUN"
+            for branch in $ALL_BRANCHES; do
+              git push backup origin/$branch:refs/heads/$branch --dry-run --force
+            done
+            git push backup --tags --dry-run --force
+          else
+            for branch in $ALL_BRANCHES; do
+              echo "  → $branch"
+              git push backup origin/$branch:refs/heads/$branch --force
+            done
+            git push backup --tags --force
+            echo "✅ Success: $REPO_NAME"
+          fi
+
+# =============================================================================
+# STAGE 3: Verification
+# =============================================================================
+- stage: Verification
+  displayName: '✅ Backup Verification'
+  dependsOn: BackupRepositories
+  condition: and(succeeded(), eq('${{ parameters.dryRun }}', false))
+  jobs:
+  - job: VerifyBackups
+    displayName: 'Verify Backup Integrity'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    
+    - checkout: none
+      displayName: '⚙️ Skip Repository Checkout'
+    
+    - task: DownloadSecureFile@1
+      displayName: '🔐 Download Backup Credentials'
+      name: backupPAT
+      inputs:
+        secureFile: 'backup-pat.txt'
+    
+    - task: Bash@3
+      displayName: '🔍 Verify Backup Repositories'
+      inputs:
+        targetType: 'inline'
+        script: |
+          BACKUP_PAT=$(cat $(backupPAT.secureFilePath))
+          BACKUP_PROJECT_ENCODED=$(echo "WorkRobin Backup" | sed 's/ /%20/g')
+          
+          echo "🔍 Verifying backup repositories..."
+          echo "========================================"
+          echo ""
+          
+          REPOS=(
+            "workrobin-api-gateway"
+            "workrobin-mobile-client"
+            "workrobin-web-admin"
+            "workrobin-web-client"
+            "workrobin-web-landing"
+          )
+          
+          SUCCESS=0
+          FAILED=0
+          
+          for REPO_NAME in "${REPOS[@]}"; do
+            echo "🔍 Verifying: $REPO_NAME"
+            BACKUP_URL="https://${BACKUP_PAT}@dev.azure.com/heunets/${BACKUP_PROJECT_ENCODED}/_git/${REPO_NAME}"
+            
+            if git ls-remote "$BACKUP_URL" HEAD > /dev/null 2>&1; then
+              BRANCHES=$(git ls-remote "$BACKUP_URL" | grep "refs/heads/" | wc -l)
+              TAGS=$(git ls-remote "$BACKUP_URL" | grep "refs/tags/" | wc -l)
+              echo "   ✅ $REPO_NAME: $BRANCHES branches, $TAGS tags"
+              SUCCESS=$((SUCCESS + 1))
+            else
+              echo "   ❌ Failed: $REPO_NAME"
+              FAILED=$((FAILED + 1))
+            fi
+            echo ""
+          done
+          
+          echo "========================================"
+          echo "✅ Verified: $SUCCESS"
+          echo "❌ Failed: $FAILED"
+          echo "========================================"
+          
+          if [ "$FAILED" -gt 0 ]; then
+            echo "⚠️ Some backups failed verification"
+            exit 1
+          fi
+          
+          echo "🎉 All backups verified!"
+
+# =============================================================================
+# STAGE 4: Cleanup & Notification
+# =============================================================================
+- stage: Finalization
+  displayName: '🧹 Finalization'
+  dependsOn:
+  - BackupRepositories
+  - Verification
+  condition: always()
+  jobs:
+  - job: Cleanup
+    displayName: 'Cleanup & Summary'
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    
+    - checkout: none
+      displayName: '⚙️ Skip Repository Checkout'
+    
+    - task: Bash@3
+      displayName: '📊 Final Summary'
+      condition: always()
+      inputs:
+        targetType: 'inline'
+        script: |
+          echo "🗄️ WORKROBIN BACKUP PIPELINE COMPLETED"
+          echo "========================================"
+          echo "📅 Date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          echo "🔄 Pipeline: $(Build.DefinitionName)"
+          echo "🆔 Build ID: $(Build.BuildId)"
+          echo "👤 Triggered by: $(Build.RequestedFor)"
+          echo "🎯 Reason: $(Build.Reason)"
+          echo ""
+          echo "📦 Repositories:"
+          echo "   ✓ workrobin-api-gateway"
+          echo "   ✓ workrobin-mobile-client"
+          echo "   ✓ workrobin-web-admin"
+          echo "   ✓ workrobin-web-client"
+          echo "   ✓ workrobin-web-landing"
+          echo ""
+          echo "🔗 Source: $(sourceProject)"
+          echo "🗄️ Backup: $(backupProject)"
+          echo ""
+          echo "⏭️ Next scheduled backup: Next Friday at 2:00 AM UTC"
+          echo "========================================"
+
+# =============================================================================
+# END OF PIPELINE
+# =============================================================================

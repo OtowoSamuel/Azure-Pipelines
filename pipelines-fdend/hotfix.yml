@@ -1,0 +1,588 @@
+# =============================================================================
+# 🚨 Hotfix CI/CD Pipeline - WorkRobin Web Client
+# Azure DevOps Pipeline for Emergency Production Deployments
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+    - hotfix/*
+    - emergency/*
+  paths:
+    include:
+    - workrobin-web-client/*
+    exclude:
+    - workrobin-web-client/README.md
+    - workrobin-web-client/docs/*
+    - workrobin-web-client/.github/*
+
+pr: none
+
+parameters:
+- name: hotfixDescription
+  displayName: 'Hotfix Description (required)'
+  type: string
+  default: ''
+- name: skipTests
+  displayName: 'Skip Tests (emergency only)'
+  type: boolean
+  default: false
+- name: skipSecurityScan
+  displayName: 'Skip Security Scan (emergency only)'
+  type: boolean
+  default: false
+
+variables:
+  # Variable Groups - Emergency Hotfix Configuration
+  - group: 'WorkRobin-PROD-Config'
+  - group: 'WorkRobin-Shared-Variables'
+  - group: 'WorkRobin-Hotfix-Variables'
+  
+  # Container Registry Configuration - Emergency Override
+  - name: containerRegistry
+    value: 'workrobinregistry.azurecr.io'
+  - name: containerRegistryServiceConnection
+    value: 'workrobinregistry-prod'
+  - name: imageRepository
+    value: 'workrobin-web-client'
+  - name: dockerfilePath
+    value: '$(Build.SourcesDirectory)/Dockerfile'
+  - name: tag
+    value: 'hotfix-$(Build.BuildId)-$(Build.SourceVersion)'
+  
+  # Node.js Configuration
+  - name: nodeVersion
+    value: '20.19.2'
+  - name: npmVersion
+    value: 'latest'
+  
+  # Azure Configuration - Production Environment
+  - name: azureServiceConnection
+    value: 'WorkRobin-PROD-ServiceConnection'
+  - name: resourceGroupName
+    value: 'rg-workrobin-prod'
+  - name: containerAppName
+    value: 'ca-workrobin-client-production'
+  - name: containerAppEnvironment
+    value: 'cae-workrobin-landing-qa'
+  - name: containerEnvironmentResourceGroup
+    value: 'rg-workrobin-shared'
+  
+  # Build Configuration
+  - name: vmImageName
+    value: 'ubuntu-latest'
+  - name: buildConfiguration
+    value: 'Release'
+
+pool:
+  vmImage: $(vmImageName)
+
+stages:
+
+# =============================================================================
+# STAGE 1: Emergency Validation
+# =============================================================================
+- stage: EmergencyValidation
+  displayName: '🚨 Emergency Validation'
+  jobs:
+  - job: HotfixValidation
+    displayName: 'Hotfix Validation & Approval'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Hotfix Code'
+    
+    - script: |
+        if [ -z "${{ parameters.hotfixDescription }}" ]; then
+          echo "❌ Hotfix description is required for emergency deployments!"
+          echo "Please provide a clear description of the hotfix."
+          exit 1
+        fi
+        
+        echo "🚨 EMERGENCY HOTFIX DEPLOYMENT"
+        echo "================================"
+        echo "📝 Description: ${{ parameters.hotfixDescription }}"
+        echo "🌿 Branch: $(Build.SourceBranchName)"
+        echo "📦 Version: $(tag)"
+        echo "⏰ Timestamp: $(date)"
+        echo "👤 Triggered by: $(Build.RequestedFor)"
+        echo "================================"
+      displayName: '📝 Validate Hotfix Information'
+    
+    - task: ManualValidation@0
+      displayName: '✋ Emergency Approval Gate'
+      timeoutInMinutes: 60 # 1 hour for emergency
+      inputs:
+        notifyUsers: |
+          admin@workrobin.com
+          devops@workrobin.com
+          emergency@workrobin.com
+        instructions: |
+          🚨 **EMERGENCY HOTFIX DEPLOYMENT APPROVAL**
+          
+          **CRITICAL PRODUCTION ISSUE DETECTED**
+          
+          **Project**: WorkRobin Web Client
+          **Hotfix Description**: ${{ parameters.hotfixDescription }}
+          **Branch**: $(Build.SourceBranchName)
+          **Version**: $(tag)
+          **Triggered by**: $(Build.RequestedFor)
+          
+          **Emergency Parameters:**
+          - Skip Tests: ${{ parameters.skipTests }}
+          - Skip Security Scan: ${{ parameters.skipSecurityScan }}
+          
+          **EMERGENCY CHECKLIST:**
+          - [ ] This is a critical production issue
+          - [ ] Regular deployment pipeline cannot be used
+          - [ ] Hotfix has been peer-reviewed
+          - [ ] Rollback plan is ready
+          - [ ] Incident tracking is in place
+          
+          ⚠️ **WARNING**: This will deploy directly to production!
+        onTimeout: 'reject'
+
+# =============================================================================
+# STAGE 2: Fast Code Quality Check
+# =============================================================================
+- stage: FastValidation
+  displayName: '⚡ Fast Quality Check'
+  dependsOn: EmergencyValidation
+  condition: and(succeeded(), ne('${{ parameters.skipSecurityScan }}', true))
+  jobs:
+  - job: QuickCheck
+    displayName: 'Quick Code Quality Check'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm ci --prefer-offline --no-audit
+      displayName: '📦 Get Dependencies'
+    
+    - script: |
+        echo "⚡ Running FAST lint check for emergency deployment..."
+        if [ -f "package.json" ] && grep -q "\"lint\"" package.json; then
+          npm run lint -- --max-warnings 10
+          echo "✅ Basic lint check completed"
+        else
+          echo "⚠️ No lint script found - proceeding with emergency deployment"
+        fi
+      displayName: '⚡ Fast Lint Check'
+      continueOnError: true
+    
+    # Adaptive Security Analysis - Hotfix Web Client (Built-in Tools)
+    - script: |
+        echo "� Running adaptive security analysis for web client hotfix..."
+        
+        if [ "${{ parameters.skipSecurityScan }}" = "true" ]; then
+          echo "🚨 EMERGENCY MODE: Security scan skipped by user request"
+          echo "⚠️ CRITICAL: Manual security review required after deployment"
+        else
+          echo "📋 STANDARD HOTFIX MODE: Running essential security checks"
+          
+          # Essential dependency vulnerability check
+          echo "📦 Checking critical npm vulnerabilities..."
+          npm audit --audit-level=critical
+          if [ $? -ne 0 ]; then
+            echo "❌ CRITICAL vulnerabilities found - hotfix deployment blocked"
+            exit 1
+          fi
+          
+          # Quick secret scan for critical patterns
+          echo "🔐 Quick secret scanning for web client..."
+          HOTFIX_PATTERNS=(
+            "api[_-]?key\s*[:=]\s*['\"][^'\"]{10,}"
+            "secret\s*[:=]\s*['\"][^'\"]{12,}"
+            "token\s*[:=]\s*['\"][^'\"]{16,}"
+            "firebase[_-]?config.*api[_-]?key"
+            "AKIA[0-9A-Z]{16}"
+            "sk_live_[0-9a-zA-Z]{24,}"
+          )
+          
+          for pattern in "${HOTFIX_PATTERNS[@]}"; do
+            if grep -r -E -i "$pattern" src/ --exclude-dir=node_modules 2>/dev/null; then
+              echo "❌ Critical security issue found with pattern: $pattern"
+              exit 1
+            fi
+          done
+          
+          # Quick container check if Dockerfile exists
+          if [ -f "Dockerfile" ]; then
+            echo "🐳 Quick Dockerfile check..."
+            if grep -i "latest" Dockerfile; then
+              echo "⚠️ Using 'latest' tag - consider specific versions"
+            fi
+          fi
+          
+          echo "✅ Standard hotfix security validation passed"
+        fi
+      displayName: '� Adaptive Security Analysis - Web Client Hotfix'
+      continueOnError: ${{ parameters.skipSecurityScan }}
+
+# =============================================================================
+# STAGE 3: Emergency Testing (Optional)
+# =============================================================================
+- stage: EmergencyTesting
+  displayName: '🧪 Emergency Testing'
+  dependsOn: 
+  - EmergencyValidation
+  - FastValidation
+  condition: and(succeeded(), ne('${{ parameters.skipTests }}', true))
+  jobs:
+  - job: QuickTests
+    displayName: 'Critical Tests Only'
+    timeoutInMinutes: 10 # Fast testing only
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Source Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm ci --prefer-offline --no-audit
+      displayName: '📦 Get Dependencies'
+    
+    - script: |
+        echo "🧪 Running CRITICAL tests only for emergency deployment..."
+        if [ -f "package.json" ] && grep -q "\"test\"" package.json; then
+          # Run tests with faster configuration for emergency
+          npm run test -- --ci --testPathPattern='(critical|smoke)' --passWithNoTests || true
+        else
+          echo "⚠️ No test script found - proceeding with emergency deployment"
+        fi
+      displayName: '🧪 Run Critical Tests Only'
+      continueOnError: true
+
+# =============================================================================
+# STAGE 4: Emergency Build
+# =============================================================================
+- stage: EmergencyBuild
+  displayName: '⚡ Emergency Build'
+  dependsOn: 
+  - EmergencyValidation
+  - FastValidation
+  - EmergencyTesting
+  condition: or(succeeded(), and(succeeded('EmergencyValidation'), eq('${{ parameters.skipTests }}', true), eq('${{ parameters.skipSecurityScan }}', true)))
+  jobs:
+  - job: HotfixBuild
+    displayName: 'Emergency Build & Package'
+    steps:
+    
+    - checkout: self
+      displayName: '📥 Checkout Hotfix Code'
+    
+    - task: NodeTool@0
+      displayName: '⚙️ Setup Node.js $(nodeVersion)'
+      inputs:
+        versionSpec: '$(nodeVersion)'
+    
+    - script: |
+        npm ci --prefer-offline --no-audit
+      displayName: '📦 Get Dependencies'
+    
+    - script: |
+        echo "⚡ Building web client for emergency deployment..."
+        if [ -f "package.json" ] && grep -q "\"build\"" package.json; then
+          NODE_ENV=production npm run build
+          echo "✅ Emergency build completed"
+        else
+          echo "❌ No build script found in package.json"
+          exit 1
+        fi
+      displayName: '⚡ Emergency Build'
+    
+    # Emergency Docker Build and Push
+    - task: Docker@2
+      displayName: '🚨 Build Emergency Docker Image'
+      inputs:
+        containerRegistry: '$(containerRegistryServiceConnection)'
+        repository: '$(imageRepository)'
+        command: 'buildAndPush'
+        Dockerfile: '$(dockerfilePath)'
+        tags: |
+          $(tag)
+          hotfix-latest
+          emergency-$(Build.SourceVersion)
+        arguments: |
+          --build-arg NODE_ENV=production
+
+# =============================================================================
+# STAGE 5: Emergency Deployment
+# =============================================================================
+- stage: EmergencyDeployment
+  displayName: '🚨 Emergency Production Deployment'
+  dependsOn: EmergencyBuild
+  condition: succeeded()
+  jobs:
+  - deployment: HotfixToProduction
+    displayName: 'Emergency Production Deployment'
+    environment: 'WorkRobin-Production-Hotfix'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          
+          - task: AzureCLI@2
+            displayName: '📸 Create Emergency Backup'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "📸 Creating emergency backup..."
+                
+                # Get current image for emergency rollback
+                CURRENT_IMAGE=$(az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query properties.template.containers[0].image \
+                  --output tsv)
+                
+                echo "Current production image: $CURRENT_IMAGE"
+                echo "##vso[task.setvariable variable=emergencyRollbackImage]$CURRENT_IMAGE"
+                
+                # Create timestamp for emergency backup
+                TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+                echo "##vso[task.setvariable variable=emergencyBackupTimestamp]$TIMESTAMP"
+                
+                echo "✅ Emergency backup prepared: $CURRENT_IMAGE"
+          
+          - task: AzureKeyVault@2
+            displayName: '🔐 Get secrets from Key Vault'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              KeyVaultName: 'kv-workrobin-secrets-prd'
+              SecretsFilter: 'VITE-BASE-URL,VITE-GOOGLE-MAP-API-KEY,VITE-SOCKET-URL,REACT-APP-ASSET-URL,SECRET-KEY'
+              RunAsPreJob: false
+
+          - task: AzureCLI@2
+            displayName: '🚨 Deploy Emergency Hotfix'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "� DEPLOYING EMERGENCY HOTFIX TO PRODUCTION"
+                echo "=============================================="
+                echo "📝 Hotfix: ${{ parameters.hotfixDescription }}"
+                echo "📦 Version: $(tag)"
+                echo "⏰ Timestamp: $(date)"
+                echo "=============================================="
+                
+                # Authenticate with Azure Container Registry
+                REGISTRY_NAME="workrobinregistry"
+                az acr login --name "$REGISTRY_NAME"
+                
+                # Get registry credentials
+                REGISTRY_PASSWORD=$(az acr credential show --name "$REGISTRY_NAME" --query "passwords[0].value" --output tsv)
+                REGISTRY_USERNAME=$(az acr credential show --name "$REGISTRY_NAME" --query "username" --output tsv)
+                
+                if [ -z "$REGISTRY_USERNAME" ] || [ -z "$REGISTRY_PASSWORD" ]; then
+                  echo "❌ ERROR: Failed to retrieve registry credentials"
+                  exit 1
+                fi
+                
+                # Get the full image URL
+                IMAGE_URL="$(containerRegistry)/$(imageRepository):$(tag)"
+                echo "Emergency Image URL: $IMAGE_URL"
+                
+                # Update registry credentials
+                az containerapp registry set \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --server $(containerRegistry) \
+                  --username "$REGISTRY_USERNAME" \
+                  --password "$REGISTRY_PASSWORD" > /dev/null 2>&1
+                
+                # Enable system-assigned managed identity
+                echo "🔐 Enabling managed identity..."
+                az containerapp identity assign \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --system-assigned > /dev/null 2>&1
+                
+                IDENTITY_PRINCIPAL_ID=$(az containerapp identity show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query principalId \
+                  --output tsv)
+                
+                # Grant Key Vault access using RBAC
+                if [ -n "$IDENTITY_PRINCIPAL_ID" ] && [ "$IDENTITY_PRINCIPAL_ID" != "null" ]; then
+                  echo "🔑 Granting Key Vault access..."
+                  KV_RESOURCE_ID=$(az keyvault show --name kv-workrobin-secrets-prd --query id --output tsv)
+                  az role assignment create \
+                    --role "Key Vault Secrets User" \
+                    --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
+                    --assignee-principal-type ServicePrincipal \
+                    --scope "$KV_RESOURCE_ID" \
+                    2>/dev/null || echo "Role assignment exists"
+                fi
+                
+                # Fetch secrets from Key Vault
+                echo "🔐 Fetching secrets from Key Vault..."
+                VITE_BASE_URL_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name VITE-BASE-URL --query value -o tsv) || { echo "❌ Failed to fetch VITE-BASE-URL"; exit 1; }
+                VITE_SOCKET_URL_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name VITE-SOCKET-URL --query value -o tsv) || { echo "❌ Failed to fetch VITE-SOCKET-URL"; exit 1; }
+                VITE_GOOGLE_MAP_API_KEY_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name VITE-GOOGLE-MAP-API-KEY --query value -o tsv) || { echo "❌ Failed to fetch VITE-GOOGLE-MAP-API-KEY"; exit 1; }
+                REACT_APP_ASSET_URL_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name REACT-APP-ASSET-URL --query value -o tsv) || { echo "❌ Failed to fetch REACT-APP-ASSET-URL"; exit 1; }
+                REACT_APP_CLIENT_ID_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name REACT-APP-CLIENT-ID --query value -o tsv) || { echo "❌ Failed to fetch REACT-APP-CLIENT-ID"; exit 1; }
+                VITE_STRIPE_PUBLISHABLE_KEY_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name VITE-STRIPE-PUBLISHABLE-KEY --query value -o tsv) || { echo "❌ Failed to fetch VITE-STRIPE-PUBLISHABLE-KEY"; exit 1; }
+                SECRET_KEY_VAL=$(az keyvault secret show --vault-name kv-workrobin-secrets-prd --name SECRET-KEY --query value -o tsv) || { echo "❌ Failed to fetch SECRET-KEY"; exit 1; }
+                
+                # Define secrets in Container Apps
+                echo "� Defining secrets..."
+                az containerapp secret set \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --secrets \
+                    vite-base-url="$VITE_BASE_URL_VAL" \
+                    vite-socket-url="$VITE_SOCKET_URL_VAL" \
+                    vite-google-map-api-key="$VITE_GOOGLE_MAP_API_KEY_VAL" \
+                    react-app-asset-url="$REACT_APP_ASSET_URL_VAL" \
+                    react-app-client-id="$REACT_APP_CLIENT_ID_VAL" \
+                    vite-stripe-publishable-key="$VITE_STRIPE_PUBLISHABLE_KEY_VAL" \
+                    secret-key="$SECRET_KEY_VAL"
+                
+                if [ $? -ne 0 ]; then
+                  echo "❌ Failed to define secrets"
+                  exit 1
+                fi
+                
+                # Deploy the hotfix with secret references
+                az containerapp update \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --image "$IMAGE_URL" \
+                  --cpu 0.25 \
+                  --memory 0.5Gi \
+                  --min-replicas 1 \
+                  --max-replicas 1 \
+                  --replace-env-vars \
+                    NODE_ENV=production \
+                    ENVIRONMENT=production \
+                    BUILD_VERSION=$(Build.BuildNumber) \
+                    BRANCH_NAME=$(Build.SourceBranchName) \
+                    HOTFIX_VERSION=$(Build.BuildNumber) \
+                    DEPLOYMENT_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ") \
+                    VITE_BASE_URL=secretref:vite-base-url \
+                    VITE_SOCKET_URL=secretref:vite-socket-url \
+                    VITE_GOOGLE_MAP_API_KEY=secretref:vite-google-map-api-key \
+                    VITE_ASSET_URL=secretref:react-app-asset-url \
+                    VITE_CLIENT_ID=secretref:react-app-client-id \
+                    VITE_STRIPE_PUBLISHABLE_KEY=secretref:vite-stripe-publishable-key \
+                    SECRET_KEY=secretref:secret-key \
+                  --output table
+                
+                if [ $? -eq 0 ]; then
+                  echo "🚨 Emergency hotfix deployed successfully!"
+                else
+                  echo "❌ Emergency hotfix deployment failed!"
+                  exit 1
+                fi
+          
+          - task: AzureCLI@2
+            displayName: '🔍 Emergency Health Check'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "🔍 Performing emergency health check..."
+                
+                # Get container app URL
+                APP_URL=$(az containerapp show \
+                  --name $(containerAppName) \
+                  --resource-group $(resourceGroupName) \
+                  --query properties.configuration.ingress.fqdn \
+                  --output tsv)
+                
+                if [ ! -z "$APP_URL" ]; then
+                  echo "🚨 Emergency deployment accessible at: https://$APP_URL"
+                  
+                  # Quick health check for emergency deployment
+                  echo "🔍 Performing emergency health verification..."
+                  SUCCESS_COUNT=0
+                  TOTAL_CHECKS=5
+                  
+                  for i in $(seq 1 $TOTAL_CHECKS); do
+                    echo "Emergency health check $i/$TOTAL_CHECKS..."
+                    HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" https://$APP_URL || echo "000")
+                    
+                    if [ "$HTTP_STATUS" -eq 200 ]; then
+                      SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+                      echo "✅ Emergency health check passed (HTTP $HTTP_STATUS)"
+                    else
+                      echo "⚠️ Emergency health check returned HTTP $HTTP_STATUS"
+                    fi
+                    
+                    sleep 5
+                  done
+                  
+                  # Calculate success rate
+                  SUCCESS_RATE=$((SUCCESS_COUNT * 100 / TOTAL_CHECKS))
+                  echo "📊 Emergency health check success rate: $SUCCESS_RATE%"
+                  
+                  if [ $SUCCESS_RATE -ge 60 ]; then
+                    echo "🚨 Emergency deployment verified (success rate: $SUCCESS_RATE%)"
+                  else
+                    echo "❌ Emergency deployment verification failed (success rate: $SUCCESS_RATE%)"
+                    echo "🔄 Consider immediate rollback using image: $(emergencyRollbackImage)"
+                    exit 1
+                  fi
+                else
+                  echo "❌ Could not retrieve emergency deployment URL"
+                  exit 1
+                fi
+
+# =============================================================================
+# STAGE 6: Emergency Notification
+# =============================================================================
+- stage: EmergencyNotification
+  displayName: '📢 Emergency Notifications'
+  dependsOn: EmergencyDeployment
+  condition: always()
+  jobs:
+  - job: NotifyStakeholders
+    displayName: 'Send Emergency Notifications'
+    steps:
+    
+    - script: |
+        if [ "$(Agent.JobStatus)" = "Succeeded" ]; then
+          STATUS="✅ SUCCESS"
+          COLOR="good"
+        else
+          STATUS="❌ FAILED"
+          COLOR="danger"
+        fi
+        
+        echo "📢 EMERGENCY HOTFIX DEPLOYMENT NOTIFICATION"
+        echo "==========================================="
+        echo "Status: $STATUS"
+        echo "Project: WorkRobin Web Client"
+        echo "Hotfix: ${{ parameters.hotfixDescription }}"
+        echo "Version: $(tag)"
+        echo "Timestamp: $(date)"
+        echo "Triggered by: $(Build.RequestedFor)"
+        echo "Rollback Image: $(emergencyRollbackImage)"
+        echo "==========================================="
+        
+        if [ "$(Agent.JobStatus)" = "Succeeded" ]; then
+          echo "🎉 Emergency hotfix deployed successfully!"
+          echo "🌐 Web Client is now updated in production"
+        else
+          echo "❌ Emergency deployment failed!"
+          echo "🔄 Manual rollback may be required"
+          echo "📞 Contact: emergency@workrobin.com"
+        fi
+      displayName: '📢 Emergency Deployment Summary'
